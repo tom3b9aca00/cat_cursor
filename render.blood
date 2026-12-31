@@ -1,0 +1,388 @@
+namespace cat_cursor
+
+/// Width and height of the cursor, in screen pixels.
+pub const SIDE: u64 = 96
+/// Each pixel averages `SAMPLES` x `SAMPLES` rays, which smooths the edges.
+priv const SAMPLES: u64 = 3
+/// Rays per side of the picture.
+priv const RAYS: u64 = 288
+/// Width of the scene, in the cat's units.
+priv const SPAN: f64 = 2.6
+/// Size of a screen pixel, in the cat's units.
+priv const PIXEL: f64 = SPAN / 96.0
+/// Width of the white sticker border, in the cat's units.
+priv const BORDER: f64 = 0.066
+
+/// A finished picture: `0xAARRGGBB` pixels from the top row down, and the pixel that clicks.
+pub struct Picture {
+    pub pixels: Vec<u32>
+    pub hot_x: u64
+    pub hot_y: u64
+}
+
+/// An orthographic camera around the cat.
+priv struct Camera {
+    pub forward: Vec3
+    pub right: Vec3
+    pub up: Vec3
+}
+
+/// What one ray met.
+@derive(Copy)
+priv enum Hit {
+    /// Not traced yet.
+    Unknown
+    Nothing
+    Border
+    Eye(f64)
+    Fur(f64)
+}
+
+/// `turn` is the angle around the cat in radians: 0 looks at its face, pi at its back.
+priv fn camera(turn: f64) -> Camera {
+    let (st, ct) = std.f64.sin_cos(turn)
+    let (sh, ch) = std.f64.sin_cos(0.36)
+    Camera {
+        forward: vec3(-ct * ch, -sh, -st * ch)
+        right: vec3(st, 0.0, -ct)
+        up: vec3(-ct * sh, ch, -st * sh)
+    }
+}
+
+/// Camera angle that shows a cat going towards `heading` (radians, 0 is right, counterclockwise).
+/// It stays turned very slightly towards the viewer.
+pub fn view_angle(heading: f64) -> f64 {
+    let away = heading + std.f64.HALF_PI
+    away - 0.1 * std.f64.sin(away)
+}
+
+/// Draws a cat in posture `p` whose body goes towards `heading`.
+pub fn render(heading: f64, p: Posture) -> Picture {
+    let cat = build(p)
+    let cam = camera(view_angle(heading))
+    // Centre the picture on the cat, by whole pixels from its face: the face then stays put
+    // under the pointer whatever the body does.
+    let (across, above) = middle(cat, cam, std.f64.max(1.25 * p.sleep, 1.12 * fallen(p)))
+    let centre = add_scaled(add_scaled(cat.face, cam.right, across * PIXEL), cam.up, above * PIXEL)
+    let unit = SPAN / RAYS.to_f64()
+    let half = RAYS.to_f64() / 2.0
+    let corner = add_scaled(add_scaled(add_scaled(centre, cam.right, -half * unit), cam.up, half * unit), cam.forward, -2.0)
+    let near = limbs_by_tile(cat, cam, centre)
+    // One ray per pixel first. Only pixels on an edge, a fold or an eye then get all their rays.
+    let coarse: Vec<Hit> = Vec.with_capacity(SIDE * SIDE)
+    for y in 0..SIDE {
+        for x in 0..SIDE { coarse.push(trace(cat, near[tile_of(x, y)], cam, ray_start(cam, corner, unit, x * SAMPLES + SAMPLES / 2, y * SAMPLES + SAMPLES / 2))) }
+    }
+    let hits: Vec<Hit> = Vec.filled(RAYS * RAYS, .Unknown)
+    let busy: Vec<bool> = Vec.with_capacity(SIDE * SIDE)
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let detailed = is_busy(cat, cam, coarse, x, y, ray_start(cam, corner, unit, x * SAMPLES + SAMPLES / 2, y * SAMPLES + SAMPLES / 2))
+            busy.push(detailed)
+            for sy in y * SAMPLES..(y + 1) * SAMPLES {
+                for sx in x * SAMPLES..(x + 1) * SAMPLES {
+                    hits[sy * RAYS + sx] = if detailed { trace(cat, near[tile_of(x, y)], cam, ray_start(cam, corner, unit, sx, sy)) } else { coarse[y * SIDE + x] }
+                }
+            }
+        }
+    }
+    let pixels: Vec<u32> = Vec.with_capacity(SIDE * SIDE)
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let colour = if busy[y * SIDE + x] { average(hits, x * SAMPLES, y * SAMPLES) } else { plain(coarse[y * SIDE + x]) }
+            if colour >> 24 == 255 {
+                pixels.push(colour)
+            } else {
+                let start = ray_start(cam, corner, unit, x * SAMPLES + SAMPLES / 2, y * SAMPLES + SAMPLES / 2)
+                pixels.push(over(colour, black(shadow(cam, start, p))))
+            }
+        }
+    }
+    if p.sleep > 0.9 { draw_snores(mut pixels, cat, cam, centre, p.nap) }
+    if p.tip != 0.0 { draw_stars(mut pixels, cat, cam, centre, p) }
+    let most = SIDE.to_f64() - 1.0
+    Picture {
+        pixels: move pixels
+        hot_x: std.f64.clamp(SIDE.to_f64() / 2.0 - across, 0.0, most).to_u64()
+        hot_y: std.f64.clamp(SIDE.to_f64() / 2.0 + above, 0.0, most).to_u64()
+    }
+}
+
+/// Middle of the cat as the camera sees it: whole pixels to the right of and above its face.
+priv fn middle(cat: Cat, cam: Camera, room: f64) -> (f64, f64) {
+    let left = 0.0
+    let right = 0.0
+    let low = 0.0
+    let high = 0.0
+    for i in 0..cat.fur.len() {
+        let l = cat.fur[i]
+        let a = flatten(cam, cat.face, l.a)
+        let b = flatten(cam, cat.face, l.b)
+        left = std.f64.min(left, std.f64.min(a.x - l.ra, b.x - l.rb))
+        right = std.f64.max(right, std.f64.max(a.x + l.ra, b.x + l.rb))
+        low = std.f64.min(low, std.f64.min(a.y - l.ra, b.y - l.rb))
+        high = std.f64.max(high, std.f64.max(a.y + l.ra, b.y + l.rb))
+    }
+    // Room for the letters above a sleeping cat, or the stars above a dizzy one.
+    high = std.f64.max(high, room)
+    (std.f64.floor((left + right) / 2.0 / PIXEL + 0.5), std.f64.floor((low + high) / 2.0 / PIXEL + 0.5))
+}
+
+/// Pixels per side of a tile.
+priv const TILE: u64 = 4
+
+priv fn tile_of(x: u64, y: u64) -> u64 { y / TILE * (SIDE / TILE) + x / TILE }
+
+/// For each tile of the picture, the limbs that can show in it, outline and joints included.
+/// Its rays then skip all the others.
+priv fn limbs_by_tile(cat: Cat, cam: Camera, centre: Vec3) -> Vec<Vec<Limb>> {
+    let size = SPAN / (SIDE / TILE).to_f64()
+    let reach = BORDER + BLEND + size * 0.7072
+    let tiles: Vec<Vec<Limb>> = []
+    for ty in 0..SIDE / TILE {
+        for tx in 0..SIDE / TILE {
+            let u = (tx.to_f64() + 0.5) * size - SPAN / 2.0
+            let v = SPAN / 2.0 - (ty.to_f64() + 0.5) * size
+            let near: Vec<Limb> = []
+            for i in 0..cat.fur.len() {
+                let l = cat.fur[i]
+                let flat = limb(flatten(cam, centre, l.a), flatten(cam, centre, l.b), 0.0, 0.0)
+                if limb_distance(flat, vec3(u, v, 0.0)) - std.f64.max(l.ra, l.rb) < reach { near.push(l) }
+            }
+            tiles.push(move near)
+        }
+    }
+    tiles
+}
+
+/// A point as the camera sees it, without its depth.
+priv fn flatten(cam: Camera, centre: Vec3, p: Vec3) -> Vec3 {
+    let q = add_scaled(p, centre, -1.0)
+    vec3(dot(q, cam.right), dot(q, cam.up), 0.0)
+}
+
+/// Where ray (`x`, `y`) starts; `corner` is the top left of the picture.
+priv fn ray_start(cam: Camera, corner: Vec3, unit: f64, x: u64, y: u64) -> Vec3 {
+    add_scaled(add_scaled(corner, cam.right, (x.to_f64() + 0.5) * unit), cam.up, -(y.to_f64() + 0.5) * unit)
+}
+
+/// Whether a pixel needs all its rays: it differs from a neighbour, or is close to an eye.
+priv fn is_busy(cat: Cat, cam: Camera, coarse: Vec<Hit>, x: u64, y: u64, start: Vec3) -> bool {
+    let me = coarse[y * SIDE + x]
+    if me is .Eye(_) { return true }
+    if me is .Fur(t) {
+        let p = add_scaled(start, cam.forward, t)
+        for i in 0..cat.eyes.len() {
+            if length(add_scaled(p, cat.eyes[i], -1.0)) < 0.15 { return true }
+        }
+    }
+    (x > 0 && differs(me, coarse[y * SIDE + x - 1]))
+        || (x + 1 < SIDE && differs(me, coarse[y * SIDE + x + 1]))
+        || (y > 0 && differs(me, coarse[(y - 1) * SIDE + x]))
+        || (y + 1 < SIDE && differs(me, coarse[(y + 1) * SIDE + x]))
+}
+
+priv fn differs(a: Hit, b: Hit) -> bool {
+    match a {
+        .Unknown | .Eye(_) => true
+        .Nothing => !(b is .Nothing)
+        .Border => !(b is .Border)
+        .Fur(ta) => if b is .Fur(tb) { std.f64.abs(ta - tb) > 0.07 } else { true }
+    }
+}
+
+/// Follows a ray to the cat. Its nearest approach tells how far the outline is.
+priv fn trace(cat: Cat, fur: Vec<Limb>, cam: Camera, origin: Vec3) -> Hit {
+    if fur.is_empty() { return .Nothing }
+    let t = 0.0
+    let nearest = 1000.0
+    for _ in 0..64 {
+        let p = add_scaled(origin, cam.forward, t)
+        let d = fur_distance(fur, p)
+        if d < 0.002 { return if on_eye(cat, cam, p) { .Eye(t) } else { .Fur(t) } }
+        nearest = std.f64.min(nearest, d)
+        t += d
+        if t > 4.0 { break }
+    }
+    if nearest < BORDER { .Border } else { .Nothing }
+}
+
+/// Eyes are yellow rings painted on the head. The lid comes down as they close, and leaves
+/// a shallow arc when they are shut.
+priv fn on_eye(cat: Cat, cam: Camera, p: Vec3) -> bool {
+    for i in 0..cat.eyes.len() {
+        let q = add_scaled(p, cat.eyes[i], -1.0)
+        if cat.dazed && cat.open > 0.5 {
+            // One arm of a spiral, turning opposite ways in the two eyes.
+            let r = length(q)
+            let way = if i == 0 { 1.0 } else { -1.0 }
+            let turns = way * std.f64.atan2(dot(q, cam.up), dot(q, cam.right)) + cat.swirl
+            let along = r / 0.068 - turns / (2.0 * std.f64.PI)
+            if r < 0.135 && along - std.f64.floor(along) < 0.52 { return true }
+            continue
+        }
+        if length(q) > 0.12 { continue }
+        let lid = 0.1 * cat.open - 0.005
+        if q.y > lid { continue }
+        let d = length(vec3(q.x, q.y / (0.5 + 0.5 * cat.open), q.z))
+        let bold = 0.008 * (1.0 - cat.open)
+        if d > 0.06 - bold && d < 0.09 + bold { return true }
+        // The edge of a half-closed lid.
+        if d < 0.09 && cat.open > 0.1 && cat.open < 0.85 && q.y > lid - 0.024 { return true }
+    }
+    false
+}
+
+/// Whether the fur drops away next to this ray: that is where the picture has a thin grey line.
+priv fn on_fold(hits: Vec<Hit>, x: u64, y: u64, depth: f64) -> bool {
+    let near: Vec<(u64, u64)> = [(x + 2, y), (x, y + 2)]
+    if x >= 2 { near.push((x - 2, y)) }
+    if y >= 2 { near.push((x, y - 2)) }
+    for i in 0..near.len() {
+        let (nx, ny) = near[i]
+        if nx < RAYS && ny < RAYS && hits[ny * RAYS + nx] is .Fur(other) && other - depth > 0.07 { return true }
+    }
+    false
+}
+
+/// Averages the rays of the pixel whose first ray is (`x0`, `y0`) into `0xAARRGGBB`.
+priv fn average(hits: Vec<Hit>, x0: u64, y0: u64) -> u32 {
+    let r = 0.0
+    let g = 0.0
+    let b = 0.0
+    let count: f64 = 0.0
+    for y in y0..y0 + SAMPLES {
+        for x in x0..x0 + SAMPLES {
+            let (cr, cg, cb): (f64, f64, f64) = match hits[y * RAYS + x] {
+                .Nothing | .Unknown => continue
+                .Border => (0.965, 0.97, 0.95)
+                .Eye(_) => (0.93, 0.71, 0.2)
+                .Fur(depth) => if on_fold(hits, x, y, depth) { (0.3, 0.3, 0.3) } else { (0.012, 0.012, 0.012) }
+            }
+            r += cr
+            g += cg
+            b += cb
+            count += 1.0
+        }
+    }
+    if count == 0.0 { return 0 }
+    let alpha = count / (SAMPLES * SAMPLES).to_f64()
+    channel(alpha) << 24 | channel(r / count) << 16 | channel(g / count) << 8 | channel(b / count)
+}
+
+/// Colour of a pixel whose rays all met the same thing.
+priv fn plain(hit: Hit) -> u32 {
+    match hit {
+        .Nothing | .Unknown => 0
+        .Border => 0xFFF6F7F2
+        .Eye(_) => 0xFFEDB533
+        .Fur(_) => 0xFF030303
+    }
+}
+
+priv fn channel(x: f64) -> u32 { std.f64.to_u8(std.f64.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+priv fn black(alpha: f64) -> u32 { channel(alpha) << 24 }
+
+/// Lays `top` over `under`; both are `0xAARRGGBB`.
+priv fn over(top: u32, under: u32) -> u32 {
+    let ta = (top >> 24).to_f64() / 255.0
+    let ua = (under >> 24).to_f64() / 255.0 * (1.0 - ta)
+    let a = ta + ua
+    if a <= 0.0 { return 0 }
+    channel(a) << 24 | blend(top, under, 16, ta / a, ua / a) | blend(top, under, 8, ta / a, ua / a) | blend(top, under, 0, ta / a, ua / a)
+}
+
+/// Mixes the colour channel at bit `shift`: `kt` of `top` with `ku` of `under`.
+priv fn blend(top: u32, under: u32, shift: u32, kt: f64, ku: f64) -> u32 {
+    let t = (top >> shift & 255).to_f64()
+    let u = (under >> shift & 255).to_f64()
+    channel((t * kt + u * ku) / 255.0) << shift
+}
+
+/// Darkness of the soft shadow on the ground, where the ray from `start` reaches it.
+priv fn shadow(cam: Camera, start: Vec3, p: Posture) -> f64 {
+    let ground = add_scaled(start, cam.forward, -start.y / cam.forward.y)
+    let body = limb(vec3(0.0, 0.0, 0.0), vec3(-0.6, 0.0, 0.0), 0.0, 0.0)
+    // It falls a little to the right of the screen, as in the video.
+    let d = limb_distance(body, add_scaled(ground, cam.right, -0.12))
+    let near = std.f64.clamp(1.0 - (d - 0.12) / 0.36, 0.0, 1.0)
+    0.26 * near * near * (3.0 - 2.0 * near) * (1.0 - 0.3 * p.run * p.stride)
+}
+
+/// Draws the stars that circle above the head of a cat that fell over.
+priv fn draw_stars(mut pixels: Vec<u32>, cat: Cat, cam: Camera, centre: Vec3, p: Posture) {
+    let shown = std.f64.clamp(2.0 * fallen(p) - 0.8, 0.0, 1.0)
+    if shown <= 0.0 { return }
+    let head = flatten(cam, centre, cat.fur[0].a)
+    let half = SIDE.to_f64() / 2.0
+    let tenth = std.f64.PI / 5.0
+    for i in 0..5 {
+        let (s, c) = std.f64.sin_cos(0.45 * p.swirl + 2.0 * tenth * i.to_f64())
+        // Nearer stars are lower and bigger.
+        let size = 3.5 - 0.6 * s
+        let cx = half + (head.x - 0.12 + 0.5 * c) / PIXEL
+        let cy = half - (head.y + 0.98 + 0.15 * s) / PIXEL
+        for y in 0..SIDE {
+            let qy = cy - y.to_f64() - 0.5
+            if std.f64.abs(qy) > size + 3.0 { continue }
+            for x in 0..SIDE {
+                let qx = x.to_f64() + 0.5 - cx
+                if std.f64.abs(qx) > size + 3.0 { continue }
+                // Fold the star onto half of one of its five points, then measure to its edge.
+                let around = std.f64.abs(std.f64.atan2(qx, qy)) % (2.0 * tenth)
+                let (fs, fc) = std.f64.sin_cos(std.f64.min(around, 2.0 * tenth - around))
+                let r = std.f64.sqrt(qx * qx + qy * qy)
+                let (ex, ey) = (0.5 * size * std.f64.cos(tenth) - size, 0.5 * size * std.f64.sin(tenth))
+                let d = ((r * fc - size) * ey - r * fs * ex) / std.f64.sqrt(ex * ex + ey * ey)
+                let rim = shown * std.f64.clamp(1.9 - d, 0.0, 1.0)
+                if rim <= 0.0 { continue }
+                let ink = shown * std.f64.clamp(0.6 - d, 0.0, 1.0)
+                let star = over(channel(ink) << 24 | 0xEDB533, channel(rim) << 24 | 0xF6F7F2)
+                pixels[y * SIDE + x] = over(star, pixels[y * SIDE + x])
+            }
+        }
+    }
+}
+
+/// Seconds between two letters, and how many are in the air.
+priv const SNORE: f64 = 1.12
+priv const SNORES: u64 = 3
+
+/// Draws the "z z z" of a cat asleep for `nap` seconds. Letters grow as they rise, then fade.
+priv fn draw_snores(mut pixels: Vec<u32>, cat: Cat, cam: Camera, centre: Vec3, nap: f64) {
+    let from = flatten(cam, centre, add_scaled(cat.fur[0].a, vec3(-0.35, 0.42, 0.0), 1.0))
+    // They drift away from the face.
+    let away = if cam.right.x > 0.0 { -1.0 } else { 1.0 }
+    let half = SIDE.to_f64() / 2.0
+    for i in 0..SNORES {
+        let started = nap - i.to_f64() * SNORE
+        if started < 0.0 { continue }
+        let age = (started / (SNORE * SNORES.to_f64())) % 1.0
+        let fade = std.f64.clamp(std.f64.min(age * 7.0, (1.0 - age) * 4.0), 0.0, 1.0)
+        let size = (0.055 + 0.055 * age) / PIXEL
+        let cx = half + (from.x + away * (0.06 + 0.16 * age)) / PIXEL
+        let cy = half - (from.y + 0.68 * age) / PIXEL
+        // The three strokes of a "z", leaning a little.
+        let corners: Vec<Vec3> = [
+            vec3(cx - 0.85 * size, cy - 0.85 * size, 0.0)
+            vec3(cx + 1.05 * size, cy - 1.15 * size, 0.0)
+            vec3(cx - 0.95 * size, cy + 1.15 * size, 0.0)
+            vec3(cx + 0.95 * size, cy + 0.85 * size, 0.0)
+        ]
+        for y in 0..SIDE {
+            if std.f64.abs(y.to_f64() + 0.5 - cy) > size * 1.2 + 3.0 { continue }
+            for x in 0..SIDE {
+                if std.f64.abs(x.to_f64() + 0.5 - cx) > size * 1.2 + 3.0 { continue }
+                let q = vec3(x.to_f64() + 0.5, y.to_f64() + 0.5, 0.0)
+                let d = 100.0
+                for k in 0..3 { d = std.f64.min(d, limb_distance(limb(corners[k], corners[k + 1], 0.0, 0.0), q)) }
+                let ink = fade * std.f64.clamp(1.1 - d, 0.0, 1.0)
+                let rim = 0.85 * fade * std.f64.clamp(2.3 - d, 0.0, 1.0)
+                if rim <= 0.0 { continue }
+                let letter = over(channel(ink) << 24 | 0x2A2A2A, channel(rim) << 24 | 0xF6F7F2)
+                pixels[y * SIDE + x] = over(letter, pixels[y * SIDE + x])
+            }
+        }
+    }
+}

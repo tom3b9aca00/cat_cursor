@@ -1,0 +1,15 @@
+Package {
+    name: "cat_cursor"
+    version: "1.0.0"
+    entry: "cat_cursor.main"
+    ffi: Ffi {
+        symbols: [
+            "GetCursorPos", "GetAsyncKeyState", "GetSystemMetrics", "SetProcessDPIAware"
+            "CreateIconFromResourceEx", "CopyIcon", "DestroyCursor", "SetSystemCursor", "SystemParametersInfoA"
+            "CreateWindowExA", "RegisterRawInputDevices", "GetRawInputData", "PeekMessageA", "DispatchMessageA"
+            "CreateMutexA", "CreateEventA", "SetEvent", "ResetEvent", "WaitForSingleObject", "ReleaseMutex"
+            "QueryPerformanceCounter", "QueryPerformanceFrequency", "timeBeginPeriod", "timeEndPeriod"
+        ]
+        windows: Link { libs: ["user32", "winmm"] }
+    }
+}

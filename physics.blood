@@ -1,0 +1,361 @@
+namespace cat_cursor
+
+/// A value pulled towards a target by a damped spring.
+@derive(Copy)
+pub struct Spring {
+    pub at: f64
+    pub speed: f64
+}
+
+priv fn still(at: f64) -> Spring { Spring { at: at, speed: 0.0 } }
+
+/// Advances `s` by `dt` seconds. `rate` is how fast it reacts; with `damping` below 1 it
+/// overshoots, then settles.
+pub fn pull(s: Spring, target: f64, rate: f64, damping: f64, dt: f64) -> Spring {
+    let speed = s.speed + (rate * rate * (target - s.at) - 2.0 * damping * rate * s.speed) * dt
+    Spring { at: s.at + speed * dt, speed: speed }
+}
+
+/// Mouse buttons, as added up in `buttons`.
+pub const LEFT_BUTTON: u64 = 1
+pub const RIGHT_BUTTON: u64 = 2
+
+/// A front paw's pat: how far along it is (see [[cat_cursor.pat]]), and whether its button is down.
+@derive(Copy)
+pub struct Pat {
+    pub at: f64
+    pub held: bool
+}
+
+/// Advances a pat by `h` seconds. The paw goes up and down fast, waits on the ground while the
+/// button is held, then returns more slowly.
+priv fn follow(p: Pat, held: bool, h: f64) -> Pat {
+    // A new click during the last pat strikes again from half way up.
+    let at = if held && !p.held { if p.at > 0.0 { 0.5 } else { 0.01 } } else { p.at }
+    if at <= 0.0 { return Pat { at: 0.0, held: held } }
+    let next = if at < 2.0 { std.f64.min(at + h / 0.065, 2.0) } else if held { at } else { at + h / 0.18 }
+    Pat { at: if next >= 3.0 { 0.0 } else { next }, held: held }
+}
+
+/// Everything the cat remembers from one frame to the next.
+pub struct Motion {
+    pub vx: f64
+    pub vy: f64
+    /// Directions of the head and body, in radians, never wrapped so they turn smoothly.
+    pub head: Spring
+    pub body: Spring
+    pub phase: f64
+    pub stride: Spring
+    /// From walking (0) to galloping (1), and which of the two it is heading for.
+    pub run: Spring
+    pub running: bool
+    pub lean: Spring
+    pub roll: Spring
+    pub squash: Spring
+    pub stretch: Spring
+    pub ears: Spring
+    pub tail1: Spring
+    pub tail2: Spring
+    pub tail3: Spring
+    pub clock: f64
+    /// Seconds since the pointer last moved, then since the cat fell asleep.
+    pub idle: f64
+    pub nap: f64
+    pub sit: Spring
+    /// Whether it turned round to face the viewer since the pointer stopped.
+    pub turned: bool
+    pub sleep: Spring
+    pub lids: Spring
+    /// Rolled up or not, how far it rolled and must roll, and seconds since the wheel turned.
+    pub ball: Spring
+    pub spin: Spring
+    pub spin_goal: f64
+    pub unscrolled: f64
+    pub left: Pat
+    pub right: Pat
+    /// Both paws strike together: the last button pressed, and seconds since.
+    pub both: bool
+    pub pressed: u64
+    pub since_press: f64
+    /// How far the pointer went round lately, in radians, and how fast it still turns.
+    pub twirl: f64
+    pub turning: f64
+    /// Seconds spent spinning (0 if not), which way, and seconds since it stopped (0 if not dizzy).
+    pub spun: f64
+    pub way: f64
+    pub dizzy: f64
+    pub daze: Spring
+    pub tip: Spring
+    /// Seconds until it feels like stretching, seconds into the stretch (0 if not), and a random number.
+    pub stretch_in: f64
+    pub stretching: f64
+    pub bow: Spring
+    pub dice: f64
+}
+
+/// Seconds without a move before the cat lies down.
+pub const LIE_AFTER: f64 = 7.0
+/// Then the times before it turns round, if its back is to the viewer, and before it sits.
+priv const TURN_AFTER: f64 = 0.6
+priv const SIT_AFTER: f64 = 1.7
+
+/// A cat standing as in the reference picture, facing down and to the right.
+pub fn standing() -> Motion {
+    let start = -std.f64.PI / 6.0
+    Motion {
+        vx: 0.0, vy: 0.0, head: still(start), body: still(start), phase: 0.0, stride: still(0.0), run: still(0.0), running: false
+        lean: still(0.0), roll: still(0.0), squash: still(0.0), stretch: still(0.0), ears: still(0.0)
+        tail1: still(0.0), tail2: still(0.0), tail3: still(0.0), clock: 0.0
+        idle: 0.0, nap: 0.0, sit: still(0.0), turned: false, sleep: still(0.0), lids: still(1.0)
+        ball: still(0.0), spin: still(0.0), spin_goal: 0.0, unscrolled: 100.0
+        left: Pat { at: 0.0, held: false }, right: Pat { at: 0.0, held: false }
+        both: false, pressed: 0, since_press: 100.0, twirl: 0.0, turning: 0.0, spun: 0.0, way: 1.0, dizzy: 0.0
+        daze: still(0.0), tip: still(0.0), stretch_in: 12.0, stretching: 0.0, bow: still(0.0), dice: 1.0
+    }
+}
+
+/// Moves the cat along: the pointer travelled (`dx`, `dy`) screen pixels, `dy` downwards, in
+/// `dt` seconds. `buttons` adds up the mouse buttons that are down;
+/// `wheel` counts the notches it turned, positive away from the user.
+pub fn advance(mut m: Motion, dx: f64, dy: f64, dt: f64, buttons: u64, wheel: f64) {
+    if wheel != 0.0 {
+        // Scrolling down rolls it forward: its face goes down the screen, like the wheel.
+        m.spin_goal = std.f64.clamp(m.spin_goal - wheel * 1.5, m.spin.at - 9.0, m.spin.at + 9.0)
+        m.unscrolled = 0.0
+        m.idle = 0.0
+        m.spun = 0.0
+        m.dizzy = 0.0
+    }
+    // The user's own moves make the draw unpredictable.
+    m.dice = (m.dice * 9301.0 + 49297.0 + std.f64.abs(dx) + 7.0 * std.f64.abs(dy)) % 233280.0
+    let steps = std.f64.floor(dt * 240.0) + 1.0
+    let h = dt / steps
+    let raw_x = dx / dt
+    let raw_y = -dy / dt
+    for _ in 0..steps.to_u64() { tick(mut m, raw_x, raw_y, h, buttons) }
+}
+
+priv fn tick(mut m: Motion, raw_x: f64, raw_y: f64, h: f64, buttons: u64) {
+    m.clock += h
+    // Left alone, the cat gets drowsy, lies down and sleeps. Any move or click wakes it.
+    m.idle = if raw_x == 0.0 && raw_y == 0.0 && buttons == 0 { m.idle + h } else { 0.0 }
+    // It finishes what it is doing before it gets sleepy.
+    if m.spun > 0.0 || m.dizzy > 0.0 { m.idle = 0.0 }
+    if m.stretching > 0.0 { m.idle = std.f64.min(m.idle, LIE_AFTER - 3.0) }
+    m.sleep = pull(m.sleep, if m.idle > LIE_AFTER { 1.0 } else { 0.0 }, if m.idle > LIE_AFTER { 5.0 } else { 13.0 }, 1.0, h)
+    let open = if m.idle > LIE_AFTER + 1.2 { 0.0 } else if m.idle > LIE_AFTER - 1.5 { 0.45 } else { 1.0 }
+    let sits = m.idle > SIT_AFTER && m.stretching == 0.0
+    m.sit = pull(m.sit, if sits { 1.0 } else { 0.0 }, if sits { 7.0 } else { 14.0 }, 0.85, h)
+    m.lids = pull(m.lids, open, if open < 1.0 { 7.0 } else { 20.0 }, 1.0, h)
+    m.nap = if m.sleep.at > 0.9 && m.lids.at < 0.1 { m.nap + h } else { 0.0 }
+    roll(mut m, h)
+    // The left paw answers the left button, the right paw the right one. The body feels the blow.
+    let raised = (m.left.at > 0.0 && m.left.at < 2.0, m.right.at > 0.0 && m.right.at < 2.0)
+    strike(mut m, buttons, h)
+    if (raised.0 && m.left.at >= 2.0) || (raised.1 && m.right.at >= 2.0) { m.squash.speed += 2.2 }
+    // Smooth the pointer's speed, and read the acceleration from the smoothing itself.
+    let ax = (raw_x - m.vx) * 14.0
+    let ay = (raw_y - m.vy) * 14.0
+    m.vx += ax * h
+    m.vy += ay * h
+    let speed = std.f64.sqrt(m.vx * m.vx + m.vy * m.vy)
+    let pace = std.f64.min(speed / 900.0, 1.3)
+
+    // The head looks where the pointer goes, the body follows the head.
+    let goal = if speed > 40.0 { nearest_turn(m.head.at, std.f64.atan2(m.vy, m.vx)) } else { m.head.at }
+    let rolling = is_rolling(m)
+    whirl(mut m, ax, ay, speed, h)
+    limber(mut m, h)
+    // It lies down side on, on the side it was facing, with its head towards the viewer.
+    let resting = m.idle > LIE_AFTER
+    let left = std.f64.cos(m.body.at) < 0.0
+    if rolling { goal = nearest_turn(m.head.at, if left { -0.68 * std.f64.PI } else { -0.32 * std.f64.PI }) }
+    if resting { goal = nearest_turn(m.head.at, if left { 1.27 * std.f64.PI } else { -0.27 * std.f64.PI }) }
+    if m.idle < TURN_AFTER { m.turned = false } else if std.f64.sin(m.body.at) > 0.1 { m.turned = true }
+    if m.turned { goal = nearest_turn(m.head.at, if left { 1.27 * std.f64.PI } else { -0.27 * std.f64.PI }) }
+    if m.stretching > 0.0 { goal = nearest_turn(m.head.at, if left { 1.13 * std.f64.PI } else { -0.13 * std.f64.PI }) }
+    if m.spun > 0.0 { goal = m.head.at + 1.5 * m.way }
+    if m.dizzy > 0.0 {
+        // It faces the viewer, and shakes its head once back up.
+        let shake = if m.dizzy > UP_AT + 0.35 { 0.9 * std.f64.sin(m.dizzy * 26.0) } else { 0.0 }
+        goal = nearest_turn(m.head.at, -std.f64.HALF_PI + 0.55 * m.way * std.f64.min(std.f64.abs(m.tip.at) / 2.0, 1.0)) + shake
+    }
+    let trunk = if resting { nearest_turn(m.body.at, if left { 1.09 * std.f64.PI } else { -0.09 * std.f64.PI }) } else { m.head.at }
+    m.head = pull(m.head, goal, if resting { 5.0 } else if m.turned { 8.0 } else { 17.0 }, 0.9, h)
+    m.body = pull(m.body, trunk, if resting { 4.0 } else if m.spun > 0.0 { 24.0 } else { 10.0 }, 0.8, h)
+
+    // It breaks into a gallop when fast, and only drops back to a walk when clearly slower.
+    if speed > 480.0 { m.running = true }
+    if speed < 300.0 { m.running = false }
+    m.run = pull(m.run, if m.running { 1.0 } else { 0.0 }, 9.0, 1.0, h)
+
+    // Slow steps follow the distance covered, so the paws do not slide. Legs only go so fast:
+    // past that, the cadence levels off and the gallop takes over.
+    let cadence = 2.1 * (1.0 - std.f64.exp(-speed / 190.0)) + 1.0 * m.run.at
+    m.phase += cadence * h * 2.0 * std.f64.PI
+    m.stride = pull(m.stride, if speed > 20.0 { 0.75 + 0.25 * std.f64.min(speed / 300.0, 1.0) } else { 0.0 }, 13.0, 0.95, h)
+
+    // Speeding up and turning push the body around; loose springs make it bounce back.
+    let (s, c) = std.f64.sin_cos(m.body.at)
+    // Forward is a change of speed, not of direction, so a steady turn does not feel like braking.
+    let gain = if speed > 1.0 { (ax * m.vx + ay * m.vy) / speed } else { 0.0 }
+    let forward = std.f64.clamp(gain / 9000.0, -1.0, 1.0)
+    let sideways = std.f64.clamp((ax * s - ay * c) / 9000.0, -1.0, 1.0)
+    let braking = std.f64.max(-forward, 0.0)
+    let long = if m.stretching > BOW { 1.0 } else { 0.0 }
+    m.lean = pull(m.lean, 0.12 * pace + 0.28 * forward + 0.2 * long, 13.0, 0.32, h)
+    m.roll = pull(m.roll, 0.24 * sideways, 13.0, 0.32, h)
+    m.squash = pull(m.squash, 0.3 * braking - 0.03 * pace, 17.0, 0.28, h)
+    m.stretch = pull(m.stretch, 0.1 * pace - 0.15 * braking + 0.24 * long, 14.0, 0.4, h)
+    m.ears = pull(m.ears, 0.35 * pace + 0.4 * std.f64.max(forward, 0.0) + 0.2 * m.run.at * std.f64.sin(m.phase), 19.0, 0.25, h)
+
+    // The tail is a whip: each joint chases the one before, later and further.
+    let wag = if speed < 25.0 { 0.05 * std.f64.sin(m.clock * 2.1) } else { (0.06 - 0.03 * m.run.at) * std.f64.sin(m.phase) }
+    m.tail1 = pull(m.tail1, std.f64.clamp(0.035 * m.body.speed - 0.1 * sideways, -0.16, 0.16) + 0.4 * wag, 15.0, 0.35, h)
+    m.tail2 = pull(m.tail2, 1.7 * m.tail1.at + 0.6 * wag, 12.0, 0.35, h)
+    m.tail3 = pull(m.tail3, 1.4 * m.tail2.at + wag, 10.0, 0.35, h)
+}
+
+/// Rolls the cat up while the wheel turns, and lets it out once it is the right way up.
+priv fn roll(mut m: Motion, h: f64) {
+    m.unscrolled += h
+    if m.unscrolled > 0.35 {
+        let turn = 2.0 * std.f64.PI
+        m.spin_goal = turn * std.f64.floor(m.spin_goal / turn + 0.5)
+    }
+    m.spin = pull(m.spin, m.spin_goal, 11.0, 1.0, h)
+    m.ball = pull(m.ball, if is_rolling(m) { 1.0 } else { 0.0 }, 20.0, 0.9, h)
+    if !is_rolling(m) && m.ball.at < 0.01 {
+        m.spin = still(0.0)
+        m.spin_goal = 0.0
+    }
+}
+
+priv fn is_rolling(m: Motion) -> bool { m.unscrolled < 0.4 || std.f64.abs(m.spin.at - m.spin_goal) > 0.6 }
+
+/// Moves the front paws. The left one answers the left button, the right one the right
+/// button; the second press of a double click brings down both.
+priv fn strike(mut m: Motion, buttons: u64, h: f64) {
+    let left = buttons & LEFT_BUTTON != 0
+    let right = buttons & RIGHT_BUTTON != 0
+    m.since_press += h
+    let button = if left && !m.left.held { LEFT_BUTTON } else if right && !m.right.held { RIGHT_BUTTON } else { 0 }
+    if button != 0 && (!m.both || m.since_press > 0.05) {
+        if button == m.pressed && m.since_press < DOUBLE_CLICK {
+            m.both = true
+            m.left = Pat { at: 0.01, held: true }
+            m.right = Pat { at: 0.01, held: true }
+        }
+        m.pressed = button
+        m.since_press = 0.0
+    }
+    // Rearing up takes longer than lifting one paw.
+    let pace = if m.both && m.left.at < 2.0 { 0.55 * h } else { h }
+    m.left = follow(m.left, left || (m.both && right), pace)
+    m.right = follow(m.right, right || (m.both && left), pace)
+    if m.both && m.left.at == 0.0 && m.right.at == 0.0 { m.both = false }
+}
+
+/// Longest time between the two presses of a double click, as Windows has it by default.
+priv const DOUBLE_CLICK: f64 = 0.5
+
+/// Seconds after spinning when it falls over, gets back up, and has recovered.
+priv const FALL_AT: f64 = 1.0
+priv const UP_AT: f64 = 3.1
+priv const WELL_AT: f64 = 4.2
+
+/// When the pointer goes round and round the cat spins, then staggers and falls over, as in
+/// the video.
+priv fn whirl(mut m: Motion, ax: f64, ay: f64, speed: f64, h: f64) {
+    let rate = if speed > 120.0 { std.f64.clamp((m.vx * ay - m.vy * ax) / (speed * speed), -25.0, 25.0) } else { 0.0 }
+    m.turning += (rate - m.turning) * 6.0 * h
+    m.twirl += (rate - m.twirl / 1.6) * h
+    if m.dizzy > 0.0 {
+        // A pointer on the move again gets it up sooner.
+        m.dizzy += if m.dizzy > FALL_AT + 0.5 && speed > 250.0 { 2.5 * h } else { h }
+        m.twirl = 0.0
+        if m.dizzy > WELL_AT { m.dizzy = 0.0 }
+    } else if m.spun > 0.0 {
+        m.spun += h
+        if m.spun > 1.0 && m.turning * m.way < 2.5 {
+            m.spun = 0.0
+            m.dizzy = h
+        }
+    } else if std.f64.abs(m.twirl) > 7.0 && !is_rolling(m) {
+        m.spun = h
+        m.way = if m.twirl > 0.0 { 1.0 } else { -1.0 }
+    }
+    let dazed = m.spun > 0.35 || (m.dizzy > 0.0 && m.dizzy < UP_AT + 0.3)
+    m.daze = pull(m.daze, if dazed { 1.0 } else { 0.0 }, 12.0, 1.0, h)
+    let lying = m.dizzy > FALL_AT && m.dizzy < UP_AT
+    let stagger = if m.dizzy > 0.0 && m.dizzy < FALL_AT { 0.5 * std.f64.sin(m.dizzy * 2.0 * std.f64.PI / 0.8) } else { 0.0 }
+    m.tip = pull(m.tip, if lying { 2.65 * m.way } else { stagger * m.way }, 10.0, 0.75, h)
+    if m.dizzy == 0.0 && std.f64.abs(m.tip.at) < 0.002 { m.tip = still(0.0) }
+}
+
+/// Seconds a stretch lasts: chest down first, then the whole body forward.
+priv const BOW: f64 = 1.5
+priv const STRETCH: f64 = 2.3
+
+/// Now and then, when the pointer rests, the cat has a good stretch. A move or a click ends it.
+priv fn limber(mut m: Motion, h: f64) {
+    m.stretch_in -= h
+    if m.idle < 0.8 || m.stretching > STRETCH {
+        m.stretching = 0.0
+    } else if m.stretching > 0.0 {
+        m.stretching += h
+    } else if m.stretch_in < 0.0 && m.idle < LIE_AFTER - 2.0 && !is_rolling(m) {
+        m.stretching = h
+        // The next one comes in 8 to 30 seconds.
+        m.stretch_in = 8.0 + 22.0 * m.dice / 233280.0
+    }
+    let down = m.stretching > 0.0 && m.stretching < BOW
+    m.bow = pull(m.bow, if down { 1.0 } else { 0.0 }, if m.idle > 0.0 { 7.0 } else { 16.0 }, 0.9, h)
+}
+
+/// The angle equal to `angle` on the circle that is closest to `from`.
+pub fn nearest_turn(from: f64, angle: f64) -> f64 {
+    let turn = 2.0 * std.f64.PI
+    angle + turn * std.f64.floor((from - angle) / turn + 0.5)
+}
+
+/// The posture `m` puts the body in. Limits keep the cat whole and inside its picture.
+pub fn posture(m: Motion) -> Posture {
+    // Blinks every few seconds; two unrelated periods keep it from looking mechanical.
+    let blink = m.clock % 3.7 < 0.14 || m.clock % 8.3 < 0.14
+    let bow = std.f64.clamp(m.bow.at, 0.0, 1.0)
+    let daze = std.f64.clamp(m.daze.at, 0.0, 1.0)
+    // Coming round, it keeps its eyes shut for a moment.
+    let shut = blink && daze < 0.5 || (m.dizzy > UP_AT && m.dizzy < UP_AT + 0.6) || bow > 0.6 || m.stretching > BOW
+    let up = if m.both { std.f64.min(pat(m.left.at).1, pat(m.right.at).1) / 0.62 } else { 0.0 }
+    Posture {
+        phase: m.phase
+        stride: std.f64.clamp(m.stride.at, 0.0, 1.15) * (1.0 - std.f64.clamp(m.ball.at, 0.0, 1.0))
+        run: std.f64.clamp(m.run.at, 0.0, 1.0)
+        lean: std.f64.clamp(m.lean.at, -0.26, 0.3)
+        roll: std.f64.clamp(m.roll.at, -0.25, 0.25)
+        squash: std.f64.clamp(m.squash.at, -0.03, 0.24)
+        stretch: std.f64.clamp(m.stretch.at, -0.15, 0.28)
+        head: std.f64.clamp(view_angle(m.body.at) - view_angle(m.head.at), -0.9, 0.9)
+        tail1: std.f64.clamp(m.tail1.at, -0.15, 0.15)
+        tail2: std.f64.clamp(m.tail2.at, -0.25, 0.25)
+        tail3: std.f64.clamp(m.tail3.at, -0.34, 0.34)
+        ears: std.f64.clamp(m.ears.at + 0.55 * m.ball.at + 0.4 * bow, -0.2, 1.0)
+        eyes: if shut { 0.0 } else { std.f64.clamp(m.lids.at, 0.0, 1.0) }
+        breath: 0.012 * std.f64.sin(m.clock * 2.6)
+        sit: std.f64.clamp(m.sit.at, 0.0, 1.04)
+        // The tail goes where the viewer can see it.
+        side: std.f64.clamp(1.5 * std.f64.cos(m.body.at), -1.0, 1.0)
+        sleep: std.f64.clamp(m.sleep.at, 0.0, 1.0)
+        nap: m.nap
+        ball: std.f64.clamp(m.ball.at, 0.0, 1.0)
+        spin: m.spin.at
+        pat_left: m.left.at
+        pat_right: m.right.at
+        rear: up
+        bow: bow
+        daze: daze
+        swirl: (m.clock * 7.0) % (40.0 * std.f64.PI)
+        tip: m.tip.at
+    }
+}

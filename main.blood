@@ -1,0 +1,42 @@
+namespace cat_cursor
+
+@derive(Copy)
+pub enum CatError {
+    BadUsage
+}
+
+/// For trying the cat without Windows: answers each `dx dy milliseconds buttons wheel` line on standard input with one picture, until the input ends.
+priv fn serve() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let motion = standing()
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {
+        let text = input.to_str()?
+        if !text.ends_with("\n") { continue }
+        input.clear()
+        for line in text.lines() {
+            let parts = line.trim().split(" ")
+            if parts.len() != 5 { continue }
+            let dx = std.num.parse_i64(parts[0])?.to_f64()
+            let dy = std.num.parse_i64(parts[1])?.to_f64()
+            let dt = std.f64.max(std.num.parse_i64(parts[2])?.to_f64(), 1.0) / 1000.0
+            advance(mut motion, dx, dy, dt, std.num.parse_u64(parts[3])?, std.num.parse_i64(parts[4])?.to_f64() / 120.0)
+            std.sys.Stdio.write_out(encode_frame(render(motion.body.at, posture(motion))))?
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, CatError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    let verb = if args.len() > 0 { args[0].clone() } else { "start" }
+    if verb == "serve" { return serve()? }
+    if verb != "start" && verb != "stop" {
+        std.sys.Stdio.eprintln("usage: cat_cursor [start | stop | serve]")
+        fail .BadUsage
+    }
+    if std.os.target() is .Windows {
+        provide { Win } { toggle(verb == "stop") }
+    } else {
+        std.sys.Stdio.eprintln("Le chat vit sous Windows : lancez ./build.sh puis dist/cat_cursor.exe")
+        fail .BadUsage
+    }
+}

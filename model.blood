@@ -1,0 +1,287 @@
+namespace cat_cursor
+
+/// A rounded limb: a segment whose radius goes from `ra` at `a` to `rb` at `b`.
+pub struct Limb {
+    pub a: Vec3
+    pub b: Vec3
+    pub ra: f64
+    pub rb: f64
+    /// `b - a`, and one over its squared length (0 for a ball), kept for speed.
+    pub ab: Vec3
+    pub scale: f64
+}
+
+/// Width of the rounded joints between limbs.
+pub const BLEND: f64 = 0.11
+
+/// How the body is held at one instant.
+pub struct Posture {
+    /// Position in the cycle of steps, in radians, and size of the steps (0 stands still).
+    pub phase: f64
+    pub stride: f64
+    /// From walking (0) to galloping (1).
+    pub run: f64
+    /// Shear of the body: forward, and to the cat's right.
+    pub lean: f64
+    pub roll: f64
+    /// Flattening (positive) and lengthening of the body.
+    pub squash: f64
+    pub stretch: f64
+    /// How far the head is turned from the body, in radians towards the cat's right.
+    pub head: f64
+    /// Sideways offsets of the tail's three joints, from its base to its tip.
+    pub tail1: f64
+    pub tail2: f64
+    pub tail3: f64
+    /// Ears folded back (0 to 1) and eyes open (0 to 1).
+    pub ears: f64
+    pub eyes: f64
+    /// Extra girth while breathing in.
+    pub breath: f64
+    /// From standing (0) to sitting (1).
+    pub sit: f64
+    /// Side its tail lies on when it sits: 1 for its right, -1 for its left.
+    pub side: f64
+    /// From standing (0) to curled up on the ground (1), and seconds spent asleep.
+    pub sleep: f64
+    pub nap: f64
+    /// Rolled up in a ball (0 to 1), and how far the ball has rolled forward, in radians.
+    pub ball: f64
+    pub spin: f64
+    /// How far along its pat each front paw is; see [[cat_cursor.pat]].
+    pub pat_left: f64
+    pub pat_right: f64
+    /// Front raised on the hind legs, to strike with both paws (0 to 1).
+    pub rear: f64
+    /// Chest down and paws stretched out in front (0 to 1).
+    pub bow: f64
+    /// Dizzy from spinning (0 to 1): spirals for eyes, which have turned by `swirl` radians.
+    pub daze: f64
+    pub swirl: f64
+    /// How far the body has tipped over sideways, in radians: pi is flat on its back.
+    pub tip: f64
+}
+
+/// How much a tipped cat has fallen: 0 while it only staggers, 1 on its back with paws in the air.
+pub fn fallen(p: Posture) -> f64 {
+    let u = std.f64.clamp((std.f64.abs(p.tip) - 0.8) / 1.2, 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// The whole cat: limbs that melt into each other, and the centres of its two ring eyes.
+/// Proportions and gait are measured on the reference video (`images/`), whose cat is 1.5 tall.
+pub struct Cat {
+    pub fur: Vec<Limb>
+    pub eyes: Vec<Vec3>
+    /// How open the eyes are, 0 to 1, and whether they are spirals, turned by `swirl` radians.
+    pub open: f64
+    pub dazed: bool
+    pub swirl: f64
+    /// Middle of the face, between the eyes.
+    pub face: Vec3
+}
+
+pub fn limb(a: Vec3, b: Vec3, ra: f64, rb: f64) -> Limb {
+    let ab = add_scaled(b, a, -1.0)
+    let len2 = dot(ab, ab)
+    Limb { a: a, b: b, ra: ra, rb: rb, ab: ab, scale: if len2 > 0.0 { 1.0 / len2 } else { 0.0 } }
+}
+
+/// A wave of the gait that peaks at `peak`, a fraction of the cycle.
+priv fn wave(p: Posture, peak: f64) -> f64 { std.f64.cos(p.phase - 2.0 * std.f64.PI * peak) }
+
+/// How far a gallop opens the back: positive when the legs are flung apart, negative when
+/// they gather under the belly.
+priv fn flex(p: Posture) -> f64 { 0.17 * p.stride * p.run * wave(p, 0.45) }
+
+/// Moves a point of the resting cat to where `p` holds it.
+priv fn bend(p: Posture, x: f64, y: f64, z: f64) -> Vec3 {
+    let walk = p.stride * (1.0 - p.run)
+    let run = p.stride * p.run
+    let wide = 1.0 + 0.5 * p.squash
+    // Walking bobs and nods twice a cycle; galloping leaps once and rocks.
+    let step = std.f64.cos(2.0 * p.phase - 2.0)
+    let bounce = 0.02 * walk * step + 0.06 * run * wave(p, 0.95)
+    let rock = 0.05 * walk * step + 0.13 * run * wave(p, 0.4)
+    let hips = 0.05 * walk * std.f64.sin(p.phase) * std.f64.min(x, 0.0)
+    let height = y * (1.0 - p.squash) + bounce + rock * x
+    // Stretching sinks the chest between the paws; rearing lifts it.
+    let front = std.f64.clamp((x + 0.56) / 0.56, 0.0, 1.0)
+    height += 0.05 * p.bow - 0.31 * p.bow * front + 0.24 * p.rear * front
+    vec3(x * wide * (1.0 + p.stretch + flex(p)) + p.lean * y + 0.1 * p.bow * front, height, z * wide + p.roll * y + hips)
+}
+
+/// Middle of the rolled up cat.
+priv fn ball_centre() -> Vec3 { vec3(-0.2, 0.46, 0.0) }
+
+/// Tips a point over sideways: about the paws at first, then about the middle of the body.
+priv fn tipped(p: Posture, at: Vec3) -> Vec3 {
+    let angle = p.tip * (1.0 - p.ball)
+    let (s, c) = std.f64.sin_cos(angle)
+    let pivot = 0.45 * std.f64.min(std.f64.abs(angle), 1.0)
+    let y = at.y - pivot
+    vec3(at.x, pivot + y * c - at.z * s, at.z * c + y * s)
+}
+
+/// A point of the body: at `stand` when up, `sit` when sitting, `lie` when asleep, and `tuck` from the middle of
+/// the ball when rolled up.
+priv fn hold(p: Posture, stand: Vec3, sit: Vec3, lie: Vec3, tuck: Vec3) -> Vec3 {
+    let awake = add_scaled(stand, add_scaled(sit, stand, -1.0), p.sit)
+    let up = add_scaled(awake, add_scaled(lie, awake, -1.0), p.sleep)
+    up = tipped(p, up)
+    if p.ball <= 0.0 { return up }
+    let (s, c) = std.f64.sin_cos(p.spin)
+    let rolled = add_scaled(ball_centre(), vec3(tuck.x * c + tuck.y * s, tuck.y * c - tuck.x * s, tuck.z), 1.0)
+    add_scaled(up, add_scaled(rolled, up, -1.0), p.ball)
+}
+
+/// Like [[cat_cursor.bend]], for points given from the middle of the head, which turns on the
+/// neck and sinks to the ground to sleep.
+priv fn bend_head(p: Posture, x: f64, y: f64, z: f64) -> Vec3 {
+    let (s, c) = std.f64.sin_cos(p.head)
+    let (tx, tz) = (x * c - z * s, x * s + z * c)
+    hold(p, bend(p, 0.11 + tx, 0.9 + y, tz), vec3(0.03 + tx, 0.98 + y, tz), vec3(0.2 + tx, 0.33 + y * 0.92, tz), vec3(0.12 + x * 0.9, 0.07 + y * 0.72, z))
+}
+
+/// Short pieces that make the tail a smooth curve.
+priv const TAIL_PARTS: u64 = 7
+
+priv fn tail_radius(u: f64) -> f64 { 0.082 - 0.06 * u }
+
+/// The point `u` (0 to 1) of the way along a smooth curve through four points.
+priv fn along(a: Vec3, b: Vec3, c: Vec3, d: Vec3, u: f64) -> Vec3 {
+    let v = u * 3.0
+    let wa = -(v - 1.0) * (v - 2.0) * (v - 3.0) / 6.0
+    let wb = v * (v - 2.0) * (v - 3.0) / 2.0
+    let wc = -v * (v - 1.0) * (v - 3.0) / 2.0
+    let wd = v * (v - 1.0) * (v - 2.0) / 6.0
+    vec3(
+        a.x * wa + b.x * wb + c.x * wc + d.x * wd,
+        a.y * wa + b.y * wb + c.y * wc + d.y * wd,
+        a.z * wa + b.z * wb + c.z * wc + d.z * wd,
+    )
+}
+
+/// Builds the cat held in posture `p`.
+pub fn build(p: Posture) -> Cat {
+    let fur: Vec<Limb> = []
+    // Head, slightly wider than deep.
+    fur.push(limb(bend_head(p, 0.0, 0.0, -0.05), bend_head(p, 0.0, 0.0, 0.05), 0.295, 0.295))
+    for side in [-1.0f64, 1.0] {
+        let tip = bend_head(p, -0.04 - 0.3 * p.ears, 0.6 - 0.13 * p.ears, (0.18 + 0.07 * p.ears) * side)
+        fur.push(limb(bend_head(p, -0.01, 0.14, 0.14 * side), tip, 0.19, 0.025))
+    }
+    // A long body with a flat back. It arches when the galloping legs gather.
+    let arch = 0.4 * std.f64.max(-flex(p), 0.0)
+    let chest = hold(p, bend(p, 0.0, 0.51, 0.0), vec3(-0.08, 0.58, 0.0), vec3(-0.05, 0.25, 0.0), vec3(0.02, -0.06, 0.0))
+    let rump = hold(p, bend(p, -0.56, 0.49 + arch, 0.0), vec3(-0.34, 0.27, 0.0), vec3(-0.5, 0.25, 0.0), vec3(-0.15, -0.06, 0.0))
+    fur.push(limb(chest, rump, 0.285 - 0.045 * p.sleep + p.breath, 0.29 - 0.05 * p.sleep + 1.5 * p.breath))
+    // Rolled up, a round belly fills the gaps between head, paws and tail.
+    if p.ball > 0.05 { fur.push(limb(ball_centre(), ball_centre(), 0.43 * p.ball, 0.43 * p.ball)) }
+    // When each paw lands, as a fraction of the cycle. Walking: hind left, front left, hind
+    // right, front right, timed on the video. Galloping: both hind paws, then both front ones.
+    let r = p.run
+    push_leg(mut fur, p, -0.56, -0.16, 0.0, 0.0)
+    push_leg(mut fur, p, 0.03, -0.17, 0.32 + 0.18 * r, p.pat_left)
+    push_leg(mut fur, p, -0.56, 0.16, 0.5 - 0.4 * r, 0.0)
+    push_leg(mut fur, p, 0.03, 0.17, 0.82 - 0.22 * r, p.pat_right)
+    // The tail: a thick arc whose tip leans forward and beats with the steps. Running streams
+    // it straight behind; asleep, it wraps around the body.
+    let back = std.f64.max(p.stride * p.run, fallen(p))
+    let beat = 0.08 * p.stride * (1.0 - p.run) * std.f64.cos(2.0 * p.phase - 3.8)
+    let t0 = hold(p, bend(p, -0.74, 0.62, 0.0), vec3(-0.56, 0.13, 0.02), vec3(-0.7, 0.14, 0.05), vec3(-0.4, -0.08, 0.0))
+    let t1 = hold(p, bend(p, -0.89 - 0.1 * back, 0.86 - 0.12 * back, 0.6 * p.tail1), vec3(-0.74, 0.07, 0.14 * p.side + 0.5 * p.tail1), vec3(-0.72, 0.09, 0.3), vec3(-0.32, -0.29, 0.04))
+    let t2 = hold(p, bend(p, -0.94 - 0.27 * back - 0.4 * beat, 1.14 - 0.28 * back, p.tail2), vec3(-0.9, 0.06, 0.34 * p.side + p.tail2), vec3(-0.42, 0.08, 0.4), vec3(-0.08, -0.43, 0.06))
+    let t3 = hold(p, bend(p, -0.88 - 0.55 * back - beat, 1.45 - 0.5 * back, p.tail3), vec3(-1.02, 0.06, 0.58 * p.side + 1.5 * p.tail3), vec3(-0.08, 0.07, 0.38), vec3(0.2, -0.4, 0.06))
+    let previous = t0
+    for i in 1..TAIL_PARTS + 1 {
+        let u = i.to_f64() / TAIL_PARTS.to_f64()
+        let next = along(t0, t1, t2, t3, u)
+        fur.push(limb(previous, next, tail_radius(u - 1.0 / TAIL_PARTS.to_f64()), tail_radius(u)))
+        previous = next
+    }
+    let head = bend_head(p, 0.0, -0.02, 0.0)
+    let eyes: Vec<Vec3> = []
+    for side in [-1.0f64, 1.0] {
+        let ahead = bend_head(p, 0.27, -0.02 - 0.035 * p.sleep, 0.16 * side)
+        eyes.push(on_surface(fur, head, normalize(add_scaled(ahead, head, -1.0))))
+    }
+    // The pointer holds the cat by its face, or by the middle when it rolls.
+    let front = on_surface(fur, head, normalize(add_scaled(bend_head(p, 0.3, -0.02, 0.0), head, -1.0)))
+    // Spinning, it turns around its own middle.
+    let steady = add_scaled(front, add_scaled(tipped(p, vec3(-0.2, 0.5, 0.0)), front, -1.0), p.daze)
+    let face = add_scaled(steady, add_scaled(ball_centre(), steady, -1.0), p.ball)
+    Cat { fur: move fur, eyes: move eyes, open: p.eyes, dazed: p.daze > 0.5, swirl: p.swirl, face: face }
+}
+
+/// Where a pat takes the paw: forward of its place, above the ground, and how much the pat
+/// overrides the walk (0 to 1). `at` runs from 0 (at rest) to 1 (raised), 2 (down in front) and
+/// 3 (back at rest).
+pub fn pat(at: f64) -> (f64, f64, f64) {
+    if at <= 0.0 || at >= 3.0 { return (0.0, 0.0, 0.0) }
+    if at < 1.0 { return (0.3 * at, 0.62 * std.f64.sin(at * std.f64.HALF_PI), std.f64.min(at * 2.0, 1.0)) }
+    if at < 2.0 {
+        let u = at - 1.0
+        return (0.3 + 0.2 * u, 0.62 * (1.0 - u * u), 1.0)
+    }
+    let u = at - 2.0
+    (0.5 * (1.0 - u), 0.1 * std.f64.sin(u * std.f64.PI), 1.0 - u * u)
+}
+
+/// Adds a leg and its paw, which rests under (`x`, `z`), lands at `lands` and pats at `pats`.
+priv fn push_leg(mut fur: Vec<Limb>, p: Posture, x: f64, z: f64, lands: f64, pats: f64) {
+    let turns = p.phase / (2.0 * std.f64.PI) - lands
+    let t = turns - std.f64.floor(turns)
+    // Part of the cycle the paw spends on the ground: most of it walking, little galloping.
+    let ground = 0.6 - 0.28 * p.run
+    let reach = p.stride * (0.2 + 0.05 * p.run)
+    let ahead = 0.0
+    let lift = 0.0
+    if t < ground {
+        // Planted: the ground carries the paw backwards at an even speed.
+        ahead = reach * (1.0 - 2.0 * t / ground)
+    } else {
+        let u = (t - ground) / (1.0 - ground)
+        ahead = reach * (2.0 * u * u * (3.0 - 2.0 * u) - 1.0)
+        lift = p.stride * (0.09 + 0.05 * p.run) * std.f64.sin(std.f64.PI * u)
+    }
+    // On its back, the paws spread and paddle in the air.
+    let down = fallen(p)
+    ahead += down * (0.16 * (if x < -0.3 { -1.0 } else { 1.0 }) + 0.07 * std.f64.sin(0.8 * p.swirl + 9.0 * lands))
+    if x > -0.3 { ahead += 0.4 * p.bow }
+    let foot_x = x * (1.0 + p.stretch + 0.5 * flex(p)) + ahead
+    let foot = hold(p, vec3(foot_x, 0.095 + lift, z * (1.0 + 0.3 * p.squash + 0.5 * down)), if x < -0.3 { vec3(-0.17, 0.095, 1.45 * z) } else { vec3(0.05, 0.095, 0.75 * z) }, vec3(x * 0.7 - 0.02, 0.1, z * 0.8), vec3(0.2 + 0.25 * x, -0.27, 0.9 * z))
+    let hip = hold(p, bend(p, x, 0.45, 0.8 * z), if x < -0.3 { vec3(-0.36, 0.24, 1.1 * z) } else { vec3(-0.02, 0.5, 0.7 * z) }, vec3(x * 0.8, 0.2, z * 0.6), vec3(0.05 + 0.2 * x, -0.1, 0.5 * z))
+    let (out, up, much) = pat(pats)
+    // Striking with both, it throws its paws up and apart, clear of the body.
+    foot = add_scaled(foot, add_scaled(vec3(x + out, 0.095 + up * (1.0 + 0.6 * p.rear), z * (0.75 + 2.1 * p.rear)), foot, -1.0), much * (1.0 - p.ball) * (1.0 - p.daze))
+    // The leg narrows to the ankle, then the paw spreads forward.
+    fur.push(limb(hip, foot, 0.17, 0.08))
+    fur.push(limb(foot, vec3(foot.x + 0.075, foot.y - 0.003, foot.z), 0.09, 0.085))
+}
+
+/// The point where a line leaving `from` towards `dir` comes out of the fur.
+priv fn on_surface(fur: Vec<Limb>, from: Vec3, dir: Vec3) -> Vec3 {
+    let p = add_scaled(from, dir, 1.0)
+    for _ in 0..40 { p = add_scaled(p, dir, -fur_distance(fur, p)) }
+    p
+}
+
+/// Distance from `p` to the surface of `l`, negative inside.
+pub fn limb_distance(l: Limb, p: Vec3) -> f64 {
+    let pa = add_scaled(p, l.a, -1.0)
+    let h = std.f64.clamp(dot(pa, l.ab) * l.scale, 0.0, 1.0)
+    length(add_scaled(pa, l.ab, -h)) - (l.ra + (l.rb - l.ra) * h)
+}
+
+/// Minimum of two distances with a rounded transition of width `k`, so joints have no crease.
+pub fn smooth_min(a: f64, b: f64, k: f64) -> f64 {
+    let h = std.f64.max(k - std.f64.abs(a - b), 0.0) / k
+    std.f64.min(a, b) - h * h * k * 0.25
+}
+
+pub fn fur_distance(fur: Vec<Limb>, p: Vec3) -> f64 {
+    let d = 1000.0
+    for i in 0..fur.len() { d = smooth_min(d, limb_distance(fur[i], p), BLEND) }
+    d
+}

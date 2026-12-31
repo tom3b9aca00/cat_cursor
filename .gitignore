@@ -1,0 +1,10 @@
+.blood/
+*.exe
+!/dist/cat_cursor.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/cat_cursor

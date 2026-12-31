@@ -1,0 +1,25 @@
+namespace cat_cursor
+
+/// A point or direction in the cat's space: `x` forward, `y` up, `z` to the cat's right.
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+
+/// `a + b * k`.
+pub fn add_scaled(a: Vec3, b: Vec3, k: f64) -> Vec3 {
+    vec3(a.x + b.x * k, a.y + b.y * k, a.z + b.z * k)
+}
+
+pub fn dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+pub fn length(a: Vec3) -> f64 { std.f64.sqrt(dot(a, a)) }
+
+pub fn normalize(a: Vec3) -> Vec3 {
+    let n = length(a)
+    vec3(a.x / n, a.y / n, a.z / n)
+}
