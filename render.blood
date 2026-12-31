@@ -60,10 +60,8 @@ pub fn view_angle(heading: f64) -> f64 {
 pub fn render(heading: f64, p: Posture) -> Picture {
     let cat = build(p)
     let cam = camera(view_angle(heading))
-    // Centre the picture on the cat, by whole pixels from its face: the face then stays put
-    // under the pointer whatever the body does.
-    let (across, above) = middle(cat, cam, std.f64.max(1.25 * p.sleep, 1.12 * fallen(p)))
-    let centre = add_scaled(add_scaled(cat.face, cam.right, across * PIXEL), cam.up, above * PIXEL)
+    let (across, above) = framing(cat, cam, 1.12 * std.f64.max(p.sleep, fallen(p)))
+    let centre = add_scaled(add_scaled(cat.middle, cam.right, across), cam.up, above)
     let unit = SPAN / RAYS.to_f64()
     let half = RAYS.to_f64() / 2.0
     let corner = add_scaled(add_scaled(add_scaled(centre, cam.right, -half * unit), cam.up, half * unit), cam.forward, -2.0)
@@ -100,32 +98,61 @@ pub fn render(heading: f64, p: Posture) -> Picture {
     }
     if p.sleep > 0.9 { draw_snores(mut pixels, cat, cam, centre, p.nap) }
     if p.tip != 0.0 { draw_stars(mut pixels, cat, cam, centre, p) }
-    let most = SIDE.to_f64() - 1.0
-    Picture {
-        pixels: move pixels
-        hot_x: std.f64.clamp(SIDE.to_f64() / 2.0 - across, 0.0, most).to_u64()
-        hot_y: std.f64.clamp(SIDE.to_f64() / 2.0 + above, 0.0, most).to_u64()
-    }
+    draw_arrow(mut pixels)
+    Picture { pixels: move pixels, hot_x: HOT, hot_y: HOT }
 }
 
-/// Middle of the cat as the camera sees it: whole pixels to the right of and above its face.
-priv fn middle(cat: Cat, cam: Camera, room: f64) -> (f64, f64) {
+/// The pixel that clicks, from the left and from the top: the tip of the arrow. It never moves.
+pub const HOT: u64 = 2
+
+/// How far right of and above the middle of the cat the picture is centred. The cat stands
+/// below and to the right of the arrow, and moves over only when it would stick out.
+priv fn framing(cat: Cat, cam: Camera, room: f64) -> (f64, f64) {
     let left = 0.0
     let right = 0.0
     let low = 0.0
-    let high = 0.0
+    // Room for the letters above a sleeping cat, or the stars above a dizzy one.
+    let high = room
     for i in 0..cat.fur.len() {
         let l = cat.fur[i]
-        let a = flatten(cam, cat.face, l.a)
-        let b = flatten(cam, cat.face, l.b)
+        let a = flatten(cam, cat.middle, l.a)
+        let b = flatten(cam, cat.middle, l.b)
         left = std.f64.min(left, std.f64.min(a.x - l.ra, b.x - l.rb))
         right = std.f64.max(right, std.f64.max(a.x + l.ra, b.x + l.rb))
         low = std.f64.min(low, std.f64.min(a.y - l.ra, b.y - l.rb))
         high = std.f64.max(high, std.f64.max(a.y + l.ra, b.y + l.rb))
     }
-    // Room for the letters above a sleeping cat, or the stars above a dizzy one.
-    high = std.f64.max(high, room)
-    (std.f64.floor((left + right) / 2.0 / PIXEL + 0.5), std.f64.floor((low + high) / 2.0 / PIXEL + 0.5))
+    let half = SPAN / 2.0 - BORDER - 1.5 * PIXEL
+    (within(-9.0 * PIXEL, right - half, left + half), within(12.0 * PIXEL, high - half, low + half))
+}
+
+/// `x` kept between `least` and `most`, or halfway if there is no room.
+priv fn within(x: f64, least: f64, most: f64) -> f64 {
+    if least > most { (least + most) / 2.0 } else { std.f64.clamp(x, least, most) }
+}
+
+/// Draws the small arrow whose tip shows exactly where a click lands.
+priv fn draw_arrow(mut pixels: Vec<u32>) {
+    let corners: Vec<(f64, f64)> = [(0.0f64, 0.0f64), (0.0, 14.5), (3.4, 11.4), (5.8, 16.6), (8.3, 15.5), (5.9, 10.4), (10.4, 10.2)]
+    let origin = HOT.to_f64() + 0.9
+    for y in 0..22 {
+        for x in 0..16 {
+            let px = x.to_f64() + 0.5 - origin
+            let py = y.to_f64() + 0.5 - origin
+            let d = 100.0
+            let inside = false
+            for i in 0..corners.len() {
+                let (ax, ay) = corners[i]
+                let (bx, by) = corners[(i + 1) % corners.len()]
+                d = std.f64.min(d, limb_distance(limb(vec3(ax, ay, 0.0), vec3(bx, by, 0.0), 0.0, 0.0), vec3(px, py, 0.0)))
+                if (ay > py) != (by > py) && px < ax + (py - ay) / (by - ay) * (bx - ax) { inside = !inside }
+            }
+            if inside { d = -d }
+            let rim = channel(1.7 - d) << 24
+            let fill = channel(0.5 - d) << 24 | 0xFFFFFF
+            pixels[y * SIDE + x] = over(over(fill, rim), pixels[y * SIDE + x])
+        }
+    }
 }
 
 /// Pixels per side of a tile.

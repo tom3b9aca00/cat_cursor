@@ -275,3 +275,18 @@ test "transparent pixels are darkened for X11" {
     assert darkened(0x80FFFFFF) == 0x80808080
     assert darkened(0x00FFFFFF) == 0
 }
+
+test "the arrow shows where clicks land, whatever the cat does" {
+    for heading in 0..8 {
+        let p = rest()
+        p.ball = (heading % 2).to_f64()
+        let picture = render(heading.to_f64() * std.f64.PI / 4.0, p)
+        assert picture.hot_x == HOT
+        assert picture.hot_y == HOT
+        // Dark on the clicking pixel, nothing beyond it, white just inside the arrow.
+        assert picture.pixels[HOT * SIDE + HOT] == 0xFF000000
+        assert picture.pixels[HOT] >> 24 < 128
+        assert picture.pixels[HOT * SIDE] >> 24 < 128
+        assert picture.pixels[(HOT + 9) * SIDE + HOT + 3] == 0xFFFFFFFF
+    }
+}

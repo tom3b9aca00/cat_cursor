@@ -37,6 +37,8 @@ choisissez une session « Xorg » ou « X11 » sur l'écran de connexion. Tapez
 
 ## Ce qu'il fait
 
+La pointe de la petite flèche montre l'endroit exact du clic ; le chat se tient juste à côté.
+
 | Vous | Le chat |
 |---|---|
 | bougez la souris | marche ou galope dans cette direction |

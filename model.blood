@@ -77,8 +77,8 @@ pub struct Cat {
     pub open: f64
     pub dazed: bool
     pub swirl: f64
-    /// Middle of the face, between the eyes.
-    pub face: Vec3
+    /// Middle of the body, which stays put in the picture.
+    pub middle: Vec3
 }
 
 pub fn limb(a: Vec3, b: Vec3, ra: f64, rb: f64) -> Limb {
@@ -206,12 +206,7 @@ pub fn build(p: Posture) -> Cat {
         let ahead = bend_head(p, 0.27, -0.02 - 0.035 * p.sleep, 0.16 * side)
         eyes.push(on_surface(fur, head, normalize(add_scaled(ahead, head, -1.0))))
     }
-    // The pointer holds the cat by its face, or by the middle when it rolls.
-    let front = on_surface(fur, head, normalize(add_scaled(bend_head(p, 0.3, -0.02, 0.0), head, -1.0)))
-    // Spinning, it turns around its own middle.
-    let steady = add_scaled(front, add_scaled(tipped(p, vec3(-0.2, 0.5, 0.0)), front, -1.0), p.daze)
-    let face = add_scaled(steady, add_scaled(ball_centre(), steady, -1.0), p.ball)
-    Cat { fur: move fur, eyes: move eyes, open: p.eyes, dazed: p.daze > 0.5, swirl: p.swirl, face: face }
+    Cat { fur: move fur, eyes: move eyes, open: p.eyes, dazed: p.daze > 0.5, swirl: p.swirl, middle: tipped(p, ball_centre()) }
 }
 
 /// Where a pat takes the paw: forward of its place, above the ground, and how much the pat
