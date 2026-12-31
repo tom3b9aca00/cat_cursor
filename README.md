@@ -64,3 +64,8 @@ blood test
 | `linux.blood` | la souris et la fenêtre du chat sous Linux (X11) |
 | `cursor_file.blood` | l'image au format des curseurs Windows |
 | `windows.blood` | la souris et les curseurs de Windows |
+
+## Licence
+
+[MIT](LICENSE) : vous pouvez utiliser, modifier et partager ce programme librement, en gardant la
+mention de licence.
