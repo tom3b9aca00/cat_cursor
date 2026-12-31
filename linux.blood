@@ -21,8 +21,6 @@ priv struct Screen {
     /// A visual with transparency.
     visual: u32
     window: u32
-    /// The small window of the dot, which stands for the pointer.
-    dot: u32
     colours: u32
     brush: u32
 }
@@ -117,7 +115,7 @@ priv fn read_screen(b: [u8]) -> Option<Screen> {
             let v = at + 8 + 24 * i
             // 32 bits, true colour, with red where our pixels have it.
             if b[at] == 32 && b[v + 4] == 4 && u32_at(b, v + 8) == 0xFF0000 {
-                return .Some(Screen { root: root, visual: u32_at(b, v), window: base + 1, dot: base + 4, colours: base + 2, brush: base + 3 })
+                return .Some(Screen { root: root, visual: u32_at(b, v), window: base + 1, colours: base + 2, brush: base + 3 })
             }
         }
         at += 8 + 24 * visuals
@@ -218,10 +216,36 @@ priv fn is_popup(fd: std.os.Fd, mut ears: Ears, window: u32) -> bool needs { std
     }
 }
 
-/// Puts `picture` in `window`: X wants colours already darkened by their transparency.
-priv fn paint(mut out: std.bytes.Bytes, s: Screen, window: u32, picture: Picture) {
+/// Whether the pointer is on a link or the like: the program under it asks for a hand cursor.
+priv fn is_link(fd: std.os.Fd, mut ears: Ears, fixes: u8) -> bool needs { std.sys.Net } fails { std.sys.IoError, CatError } {
+    let out = std.bytes.Bytes.new()
+    ask(mut out, fixes, 25, [])
+    try {
+        let r = answer(fd, mut ears, out)?
+        // The name comes after the picture of the cursor.
+        is_hand(r, 32 + 4 * u16_at(r, 12) * u16_at(r, 14), u16_at(r, 28))
+    } catch {
+        // No cursor at all.
+        CatError.ServerRefused => false
+        _ => ?
+    }
+}
+
+/// Whether the `len` bytes at `at` name a hand cursor: "pointer", or "hand2" and its kin.
+pub fn is_hand(b: [u8], at: u64, len: u64) -> bool {
+    if at + len > b.len() { return false }
+    let name: Vec<u8> = []
+    for i in at..at + len { name.push(b[i]) }
+    for hand in ["pointer", "hand", "hand1", "hand2", "pointing_hand"] {
+        if name == std.bytes.of_str(hand) { return true }
+    }
+    false
+}
+
+/// Puts `picture` in the window: X wants colours already darkened by their transparency.
+priv fn paint(mut out: std.bytes.Bytes, s: Screen, picture: Picture) {
     request(mut out, 72, 2, 5 + picture.side * picture.side)
-    out.push_u32_le(window)
+    out.push_u32_le(s.window)
     out.push_u32_le(s.brush)
     out.push_u16_le(picture.side.to_u16())
     out.push_u16_le(picture.side.to_u16())
@@ -305,12 +329,10 @@ pub fn toggle_x11(only_stop: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Fs
     if only_stop && !running { return }
     let out = std.bytes.Bytes.new()
     ask(mut out, 78, 0, [s.colours, s.root, s.visual])
-    // Unmanaged windows, transparent, that start off the screen.
+    // An unmanaged window, transparent, that starts off the screen.
     let corner = coordinate(-200.0).to_u32()
-    for (window, side) in [(s.window, SIDE), (s.dot, spot().side)] {
-        let size = side.to_u32()
-        ask(mut out, 1, 32, [window, s.root, corner << 16 | corner, size << 16 | size, 1 << 16, s.visual, 0x220A, 0, 0, 1, s.colours])
-    }
+    let size = SIDE.to_u32()
+    ask(mut out, 1, 32, [s.window, s.root, corner << 16 | corner, size << 16 | size, 1 << 16, s.visual, 0x220A, 0, 0, 1, s.colours])
     ask(mut out, 22, 0, [s.window, name, 0])
     if running {
         ask(mut out, 23, 0, [name])
@@ -330,33 +352,30 @@ pub fn toggle_x11(only_stop: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Fs
     let _ = answer(fd, mut ears, out)?
     out.clear()
     ask(mut out, ears.input, 46, [s.root, 1, 1 << 16 | 1, 1 << 15])
-    // Clicks go through the windows: the part of them that takes clicks is empty.
-    for window in [s.window, s.dot] {
-        ask(mut out, shape, 1, [2 << 8, window, 0])
-        ask(mut out, 8, 0, [window])
-    }
+    // Clicks go through the window: the part of it that takes them is empty.
+    ask(mut out, shape, 1, [2 << 8, s.window, 0])
+    ask(mut out, 8, 0, [s.window])
     // The version must be asked before the cursor can be hidden.
     ask(mut out, fixes, 0, [4, 0])
     let _ = answer(fd, mut ears, out)?
     out.clear()
     ask(mut out, fixes, 29, [s.root])
     std.sys.Net.send(fd, out.view_of())?
-    walk(fd, mut ears, s, shape)?
+    walk(fd, mut ears, s, shape, fixes)?
 }
 
 /// Milliseconds on a clock that never goes back.
 priv fn clock_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
 
-/// Draws the dot on the pointer and the cat that runs after it, until another cat takes over.
-priv fn walk(fd: std.os.Fd, mut ears: Ears, s: Screen, shape: u8) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, CatError } {
+/// Draws the cat on the pointer until another cat takes its place.
+priv fn walk(fd: std.os.Fd, mut ears: Ears, s: Screen, shape: u8, fixes: u8) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, CatError } {
     // Whoever owns this name blends transparent windows. It can start or stop at any time.
     let blender = atom(fd, mut ears, "_NET_WM_CM_S0")?
     let blended = false
-    let mark = spot()
     let motion = standing()
     let (last_x, last_y, _, _) = pointer(fd, mut ears, s.root)?
-    motion.x.at = last_x
-    motion.y.at = last_y
+    motion.x = last_x
+    motion.y = last_y
     ears.clicked = 0
     let then = clock_now() - 16.0
     let moved = then
@@ -364,41 +383,30 @@ priv fn walk(fd: std.os.Fd, mut ears: Ears, s: Screen, shape: u8) needs { std.sy
     while !ears.evicted {
         let start = clock_now()
         let (x, y, down, under) = pointer(fd, mut ears, s.root)?
-        let mouse = Mouse { x: x, y: y, buttons: down | ears.clicked, wheel: ears.wheel, menu: is_popup(fd, mut ears, under)? }
+        let fine = is_link(fd, mut ears, fixes)? || is_popup(fd, mut ears, under)?
+        let mouse = Mouse { x: x, y: y, buttons: down | ears.clicked, wheel: ears.wheel, fine: fine }
         ears.clicked = 0
         ears.wheel = 0.0
         if x != last_x || y != last_y || mouse.buttons != 0 || mouse.wheel != 0.0 { moved = start }
         last_x = x
         last_y = y
-        chase(mut motion, mouse, std.f64.clamp(start - then, 1.0, 200.0) / 1000.0)
+        follow_mouse(mut motion, mouse, std.f64.clamp(start - then, 1.0, 200.0) / 1000.0)
         then = start
-        // The dot does not wait for the cat to be drawn.
-        let out = std.bytes.Bytes.new()
-        put_dot(mut out, s, mark, x, y)
-        std.sys.Net.send(fd, out.view_of())?
         let picture = render(motion.body.at, posture(motion))
-        out.clear()
+        let out = std.bytes.Bytes.new()
         if frames % 60 == 0 {
             blended = owner(fd, mut ears, blender)? != 0
             // Gives the window its full square back.
             if blended { ask(mut out, shape, 2, [0, s.window, 0, 0]) }
-            if blended { ask(mut out, shape, 2, [0, s.dot, 0, 0]) } else { cut_out(mut out, shape, s.dot, mark) }
-            paint(mut out, s, s.dot, mark)
         }
         frames += 1
         if !blended { cut_out(mut out, shape, s.window, picture) }
-        paint(mut out, s, s.window, picture)
-        place(mut out, s.window, std.f64.floor(motion.x.at + 0.5) - picture.hot_x.to_f64(), std.f64.floor(motion.y.at + 0.5) - picture.hot_y.to_f64())
-        // The pointer moved on during the drawing.
+        paint(mut out, s, picture)
+        // The pointer moved on during the drawing: the cat goes where it is now.
         let (at_x, at_y, _, _) = pointer(fd, mut ears, s.root)?
-        put_dot(mut out, s, mark, at_x, at_y)
+        place(mut out, s.window, at_x - picture.hot_x.to_f64(), at_y - picture.hot_y.to_f64())
         std.sys.Net.send(fd, out.view_of())?
         let rest = std.f64.max(pace(start - moved) - (clock_now() - start), 1.0)
         std.sys.Clock.sleep(std.time.millis(rest.to_i64()))
     }
-}
-
-/// Puts the middle of the dot exactly on (`x`, `y`), above the cat.
-priv fn put_dot(mut out: std.bytes.Bytes, s: Screen, mark: Picture, x: f64, y: f64) {
-    place(mut out, s.dot, x - mark.hot_x.to_f64(), y - mark.hot_y.to_f64())
 }

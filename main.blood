@@ -11,7 +11,7 @@ pub enum CatError {
     NoTransparency
 }
 
-/// For trying the cat without Windows: answers each `dx dy milliseconds buttons wheel menu` line on standard input with one picture, until the input ends.
+/// For trying the cat without Windows: answers each `dx dy milliseconds buttons wheel fine` line on standard input with one picture, until the input ends.
 priv fn serve() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let motion = standing()
     let (x, y) = (0.0f64, 0.0f64)
@@ -28,9 +28,9 @@ priv fn serve() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, 
             let dt = std.f64.max(std.num.parse_i64(parts[2])?.to_f64(), 1.0) / 1000.0
             let mouse = Mouse {
                 x: x, y: y, buttons: std.num.parse_u64(parts[3])?
-                wheel: std.num.parse_i64(parts[4])?.to_f64() / 120.0, menu: parts[5] == "1"
+                wheel: std.num.parse_i64(parts[4])?.to_f64() / 120.0, fine: parts[5] == "1"
             }
-            chase(mut motion, mouse, dt)
+            follow_mouse(mut motion, mouse, dt)
             std.sys.Stdio.write_out(encode_frame(render(motion.body.at, posture(motion))))?
         }
     }

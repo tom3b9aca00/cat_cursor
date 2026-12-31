@@ -37,14 +37,13 @@ choisissez une session « Xorg » ou « X11 » sur l'écran de connexion. Tapez
 
 ## Ce qu'il fait
 
-Le petit point gris est votre vrai curseur : son centre est l'endroit exact du clic, et il suit la
-souris sans retard. Le chat court après lui.
+Le chat est la souris : le clic se fait juste devant ses pattes avant.
 
 | Vous | Le chat |
 |---|---|
-| bougez la souris | court après le point et l'attrape |
+| bougez la souris | marche ou galope dans cette direction |
 | déplacez un fichier | le tire avec ses pattes avant |
-| passez sur un menu | devient tout petit pour ne rien cacher |
+| passez sur un lien ou un menu | devient tout petit, pour viser juste |
 | cliquez à gauche ou à droite | tape de la patte gauche ou droite, et fait des ondes |
 | double-cliquez | frappe des deux pattes avant |
 | tournez la molette | se met en boule et roule dans le même sens |

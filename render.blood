@@ -131,23 +131,6 @@ priv fn middle(cat: Cat, cam: Camera, p: Posture, pixel: f64) -> (f64, f64) {
     (std.f64.floor((left + right) / 2.0 / pixel + 0.5), std.f64.floor((low + high) / 2.0 / pixel + 0.5))
 }
 
-/// Side of the picture of the dot, and its pixel that clicks.
-priv const DOT_SIDE: u64 = 32
-priv const DOT_HOT: u64 = 8
-
-/// The dot that replaces the pointer: its centre is exactly where a click lands. Grey with a
-/// light rim, it shows on any colour, and on the cat.
-pub fn spot() -> Picture {
-    let pixels: Vec<u32> = []
-    for y in 0..DOT_SIDE {
-        for x in 0..DOT_SIDE {
-            let d = length(vec3(x.to_f64() - DOT_HOT.to_f64(), y.to_f64() - DOT_HOT.to_f64(), 0.0))
-            pixels.push(over(channel(4.0 - d) << 24 | 0x7C7C7C, channel(5.4 - d) << 24 | 0xF6F7F2))
-        }
-    }
-    Picture { pixels: move pixels, side: DOT_SIDE, hot_x: DOT_HOT, hot_y: DOT_HOT }
-}
-
 /// Radius of a click's ring at its widest, in the cat's units.
 priv const RING: f64 = 0.62
 

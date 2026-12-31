@@ -4,14 +4,13 @@ Package {
     entry: "cat_cursor.main"
     ffi: Ffi {
         symbols: [
-            "GetCursorPos", "GetAsyncKeyState", "GetSystemMetrics", "SetProcessDpiAwareness", "ShowWindow", "SetWindowPos"
-            "UpdateLayeredWindow", "CreateCompatibleDC", "CreateDIBSection", "SelectObject", "SetDIBits"
+            "GetCursorPos", "GetAsyncKeyState", "GetSystemMetrics", "SetProcessDpiAwareness", "GetCursorInfo", "LoadCursorA"
             "WindowFromPoint", "GetAncestor", "GetWindowLongA", "GetWindowRect"
             "CreateIconFromResourceEx", "CopyIcon", "DestroyCursor", "SetSystemCursor", "SystemParametersInfoA"
             "CreateWindowExA", "RegisterRawInputDevices", "GetRawInputData", "PeekMessageA", "DispatchMessageA"
             "CreateMutexA", "CreateEventA", "SetEvent", "ResetEvent", "WaitForSingleObject", "ReleaseMutex"
             "QueryPerformanceCounter", "QueryPerformanceFrequency", "timeBeginPeriod", "timeEndPeriod"
         ]
-        windows: Link { libs: ["user32", "winmm", "gdi32", "shcore"] }
+        windows: Link { libs: ["user32", "winmm", "shcore"] }
     }
 }

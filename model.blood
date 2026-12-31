@@ -57,7 +57,7 @@ pub struct Posture {
     pub bow: f64
     /// Front paws holding what the pointer drags (0 to 1).
     pub grab: f64
-    /// Size of the whole cat, 1 when it is not on a menu.
+    /// Size of the whole cat, 1 when it is not on a menu or a link.
     pub size: f64
     /// How far the ring of the last click has spread (0 to 1, from 1 on there is none).
     pub ripple: f64

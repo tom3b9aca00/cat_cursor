@@ -275,60 +275,50 @@ test "transparent pixels are darkened for X11" {
     assert darkened(0x00FFFFFF) == 0
 }
 
-test "the middle of the dot is where clicks land" {
-    let d = spot()
-    for k in 0u64..5 {
-        for (dx, dy) in [(k, 0u64), (0u64, k)] {
-            let here = d.pixels[(d.hot_y + dy) * d.side + d.hot_x + dx]
-            assert here == d.pixels[(d.hot_y - dy) * d.side + d.hot_x - dx]
-            assert here >> 24 == 255
-        }
-    }
-    assert encode_frame(d).len() == 4 + 40 + d.side * d.side * 4 + d.side / 8 * d.side
-}
-
-priv fn mouse(x: f64, y: f64, buttons: u64, menu: bool) -> Mouse { Mouse { x: x, y: y, buttons: buttons, wheel: 0.0, menu: menu } }
-
-test "the cat runs after the pointer and stops on it" {
-    let m = standing()
-    chase(mut m, mouse(900.0, -400.0, 0, false), 0.016)
-    assert m.x.at < 100.0
-    for i in 0..60 {
-        chase(mut m, mouse(900.0, -400.0, 0, false), 0.016)
-        if i == 15 { assert m.run.at > 0.5 }
-        if i % 4 == 0 { assert is_whole(render(m.body.at, posture(m))) }
-    }
-    assert std.f64.abs(m.x.at - 900.0) < 3.0
-    assert std.f64.abs(m.y.at + 400.0) < 3.0
-    for _ in 0..60 { chase(mut m, mouse(900.0, -400.0, 0, false), 0.016) }
-    assert m.x.at == 900.0
-    assert m.y.at == -400.0
-    assert m.idle > 0.3
-}
+priv fn mouse(x: f64, y: f64, buttons: u64, fine: bool) -> Mouse { Mouse { x: x, y: y, buttons: buttons, wheel: 0.0, fine: fine } }
 
 test "it holds on to what the pointer drags" {
     let m = standing()
-    for _ in 0..20 { chase(mut m, mouse(0.0, 0.0, LEFT_BUTTON, false), 0.016) }
+    for _ in 0..20 { follow_mouse(mut m, mouse(0.0, 0.0, LEFT_BUTTON, false), 0.016) }
     // A click in place holds nothing.
     assert m.grab.at == 0.0
     for i in 0..60 {
-        chase(mut m, mouse(6.0 * i.to_f64(), 0.0, LEFT_BUTTON, false), 0.016)
+        follow_mouse(mut m, mouse(6.0 * i.to_f64(), 0.0, LEFT_BUTTON, false), 0.016)
         if i % 4 == 0 { assert is_whole(render(m.body.at, posture(m))) }
     }
     assert m.grab.at > 0.9
-    // Its paws stay on the thing.
-    assert std.f64.abs(m.x.at - 354.0) < 12.0
-    for _ in 0..40 { chase(mut m, mouse(354.0, 0.0, 0, false), 0.016) }
+    for _ in 0..40 { follow_mouse(mut m, mouse(354.0, 0.0, 0, false), 0.016) }
     assert m.grab.at < 0.05
 }
 
-test "it shrinks on menus" {
+test "it shrinks on menus and links" {
     let m = standing()
     for i in 0..60 {
-        chase(mut m, mouse(0.0, 0.0, 0, true), 0.016)
+        follow_mouse(mut m, mouse(0.0, 0.0, 0, true), 0.016)
         if i % 5 == 0 { assert is_whole(render(m.body.at, posture(m))) }
     }
     assert posture(m).size < 0.56
-    for _ in 0..60 { chase(mut m, mouse(0.0, 0.0, 0, false), 0.016) }
+    for _ in 0..60 { follow_mouse(mut m, mouse(0.0, 0.0, 0, false), 0.016) }
     assert posture(m).size > 0.99
+}
+
+test "the click point is at the front paws, whatever the direction" {
+    for heading in 0..8 {
+        let p = rest()
+        let angle = heading.to_f64() * std.f64.PI / 4.0
+        let picture = render(angle, p)
+        let lowest: u64 = 0
+        for i in 0..picture.pixels.len() { if picture.pixels[i] == 0xFF030303 { lowest = i / SIDE } }
+        // Never above the paws' level by more than the depth of the body.
+        assert picture.hot_y <= lowest + 6
+        assert picture.hot_y + 16 >= lowest
+    }
+}
+
+test "hand cursors are recognised by name" {
+    let name = std.bytes.of_str("..hand2")
+    assert is_hand(name, 2, 5)
+    assert !is_hand(name, 0, 7)
+    assert !is_hand(name, 2, 50)
+    assert !is_hand(std.bytes.of_str("left_ptr"), 0, 8)
 }

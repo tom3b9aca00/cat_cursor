@@ -40,31 +40,14 @@ priv struct Bounds {
     bottom: i32
 }
 
-/// `BITMAPINFOHEADER`.
+/// `CURSORINFO`.
 @repr(C)
 @derive(Copy)
-priv struct BitmapInfo {
+priv struct CursorInfo {
     size: u32
-    width: i32
-    height: i32
-    planes: u16
-    bits: u16
-    compression: u32
-    bytes: u32
-    across: i32
-    down: i32
-    used: u32
-    important: u32
-}
-
-/// `BLENDFUNCTION`.
-@repr(C)
-@derive(Copy)
-priv struct Blending {
-    operation: u8
-    flags: u8
-    opacity: u8
-    format: u8
+    flags: u32
+    cursor: u64
+    at: Point
 }
 
 /// The Windows functions the cat needs. Handles are plain numbers; 0 is none.
@@ -74,13 +57,8 @@ priv extern service Win {
     fn key_state(key: i32) -> i16 = "GetAsyncKeyState"
     fn system_metric(index: i32) -> i32 = "GetSystemMetrics"
     fn set_dpi_awareness(level: i32) -> i32 = "SetProcessDpiAwareness"
-    fn show_window(window: u64, how: i32) -> i32 = "ShowWindow"
-    fn set_window_pos(window: u64, after: i64, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32 = "SetWindowPos"
-    fn update_window(window: u64, screen: u64, to: Point, size: Point, canvas: u64, from: Point, key: u32, blending: Blending, how: u32) -> i32 = "UpdateLayeredWindow"
-    fn create_canvas(like: u64) -> u64 = "CreateCompatibleDC"
-    fn create_bitmap(canvas: u64, info: BitmapInfo, usage: u32, mut bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection"
-    fn select(canvas: u64, thing: u64) -> u64 = "SelectObject"
-    fn set_bits(canvas: u64, bitmap: u64, first: u32, lines: u32, @ptr bits: [u32], info: BitmapInfo, usage: u32) -> i32 = "SetDIBits"
+    fn cursor_info(mut info: CursorInfo) -> i32 = "GetCursorInfo"
+    fn load_cursor(program: u64, id: u64) -> u64 = "LoadCursorA"
     fn window_at(point: i64) -> u64 = "WindowFromPoint"
     fn ancestor(window: u64, which: u32) -> u64 = "GetAncestor"
     fn window_long(window: u64, index: i32) -> i32 = "GetWindowLongA"
@@ -110,9 +88,9 @@ priv extern service Win {
 /// What `WaitForSingleObject` answers when the time is up.
 priv const TIMED_OUT: u32 = 258
 
-/// Turns every system cursor into `picture`, or the dot would vanish over text and window edges: arrow, text, busy,
+/// Turns every system cursor into `picture`, or the cat would vanish over text and window edges: arrow, text, busy,
 /// cross, up, the resize arrows, move, forbidden, hand, arrow+busy, help.
-priv fn replace_cursors(picture: [u8]) needs { Win } {
+priv fn show(picture: [u8]) needs { Win } {
     let cursor = Win.create_cursor(picture, 0, 0x30000, 0, 0, 0)
     if cursor == 0 { return }
     for id in [32512u32, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651] {
@@ -177,49 +155,6 @@ priv fn now() -> f64 needs { Win } {
     count.to_f64() * 1000.0 / rate.to_f64()
 }
 
-/// The cat's own window, and what it takes to draw in it.
-@derive(Copy)
-priv struct Stage {
-    window: u64
-    canvas: u64
-    bitmap: u64
-    /// The empty bitmap the canvas came with.
-    blank: u64
-}
-
-priv fn bitmap_info() -> BitmapInfo {
-    // A negative height puts the top row first.
-    BitmapInfo {
-        size: 40, width: SIDE.to_i32(), height: -SIDE.to_i32(), planes: 1, bits: 32
-        compression: 0, bytes: 0, across: 0, down: 0, used: 0, important: 0
-    }
-}
-
-/// Opens a transparent window above all others, that clicks go through and that never takes the
-/// keyboard.
-priv fn open_stage() -> Stage needs { Win } {
-    let window = Win.create_window(0x080800A8, c"STATIC", c"", 0x80000000, 0, 0, SIDE.to_i32(), SIDE.to_i32(), 0, 0, 0, 0)
-    let canvas = Win.create_canvas(0)
-    let bits: u64 = 0
-    let bitmap = Win.create_bitmap(canvas, bitmap_info(), 0, mut bits, 0, 0)
-    let blank = Win.select(canvas, bitmap)
-    let _ = Win.show_window(window, 4)
-    Stage { window: window, canvas: canvas, bitmap: bitmap, blank: blank }
-}
-
-/// Shows `picture` with its top left corner at (`x`, `y`).
-priv fn present(stage: Stage, picture: Picture, x: f64, y: f64) needs { Win } {
-    let pixels: Vec<u32> = Vec.with_capacity(SIDE * SIDE)
-    for i in 0..picture.pixels.len() { pixels.push(darkened(picture.pixels[i])) }
-    // Windows only writes to a bitmap that no canvas holds.
-    let _ = Win.select(stage.canvas, stage.blank)
-    let _ = Win.set_bits(stage.canvas, stage.bitmap, 0, SIDE.to_u32(), pixels, bitmap_info(), 0)
-    let _ = Win.select(stage.canvas, stage.bitmap)
-    let blending = Blending { operation: 0, flags: 0, opacity: 255, format: 1 }
-    let size = Point { x: SIDE.to_i32(), y: SIDE.to_i32() }
-    let _ = Win.update_window(stage.window, 0, Point { x: x.to_i32(), y: y.to_i32() }, size, stage.canvas, Point { x: 0, y: 0 }, 0, blending, 2)
-}
-
 /// Whether the window under `at` is a menu, a list or the like: small, always on top, untitled.
 priv fn is_menu(at: Point) -> bool needs { Win } {
     let packed = at.x.to_i64() & 0xFFFFFFFF | at.y.to_i64() << 32
@@ -232,20 +167,24 @@ priv fn is_menu(at: Point) -> bool needs { Win } {
     on_top && !titled && b.right - b.left < 700
 }
 
+/// Whether the pointer is on a link or the like: the program under it asks for the hand cursor.
+priv fn on_link() -> bool needs { Win } {
+    let info = CursorInfo { size: 24, flags: 0, cursor: 0, at: Point { x: 0, y: 0 } }
+    // The hand keeps its handle when its picture is replaced by the cat's.
+    Win.cursor_info(mut info) != 0 && info.cursor != 0 && info.cursor == Win.load_cursor(0, 32649)
+}
+
 /// Lets the cat out until `stop` is signalled.
 priv fn play(stop: u64) needs { Win } {
-    let stage = open_stage()
-    let pointer = encode_frame(spot())
     let motion = standing()
     let last = Point { x: 0, y: 0 }
     let _ = Win.get_cursor_pos(mut last)
-    motion.x.at = last.x.to_f64()
-    motion.y.at = last.y.to_f64()
+    motion.x = last.x.to_f64()
+    motion.y = last.y.to_f64()
     let _ = buttons_down()
     hear_wheel()
     let then = now() - 16.0
     let moved = then
-    let frames: u64 = 0
     loop {
         let start = now()
         // The position cannot be read while Windows shows its lock screen.
@@ -255,16 +194,10 @@ priv fn play(stop: u64) needs { Win } {
         let wheel = wheel_turn()
         if at.x != last.x || at.y != last.y || buttons != 0 || wheel != 0.0 { moved = start }
         last = at
-        let mouse = Mouse { x: at.x.to_f64(), y: at.y.to_f64(), buttons: buttons, wheel: wheel, menu: is_menu(at) }
-        chase(mut motion, mouse, std.f64.clamp(start - then, 1.0, 200.0) / 1000.0)
+        let mouse = Mouse { x: at.x.to_f64(), y: at.y.to_f64(), buttons: buttons, wheel: wheel, fine: on_link() || is_menu(at) }
+        follow_mouse(mut motion, mouse, std.f64.clamp(start - then, 1.0, 200.0) / 1000.0)
         then = start
-        let picture = render(motion.body.at, posture(motion))
-        // Windows puts its own cursors back at times, when a setting changes for instance.
-        if frames % 120 == 0 { replace_cursors(pointer) }
-        // New menus open above the cat: it climbs back on top.
-        if frames % 6 == 0 { let _ = Win.set_window_pos(stage.window, -1, 0, 0, 0, 0, 0x13) }
-        frames += 1
-        present(stage, picture, std.f64.floor(motion.x.at + 0.5) - picture.hot_x.to_f64(), std.f64.floor(motion.y.at + 0.5) - picture.hot_y.to_f64())
+        show(encode_frame(render(motion.body.at, posture(motion))))
         let rest = std.f64.max(pace(start - moved) - (now() - start), 1.0)
         if Win.wait(stop, rest.to_u32()) != TIMED_OUT { return }
     }
