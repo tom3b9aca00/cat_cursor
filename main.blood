@@ -3,6 +3,12 @@ namespace cat_cursor
 @derive(Copy)
 pub enum CatError {
     BadUsage
+    /// Linux: no X11 display on this computer, or a Wayland session.
+    NoDisplay
+    ServerRefused
+    ServerGone
+    ServerTooOld
+    NoTransparency
 }
 
 /// For trying the cat without Windows: answers each `dx dy milliseconds buttons wheel` line on standard input with one picture, until the input ends.
@@ -25,18 +31,44 @@ priv fn serve() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, 
     }
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, CatError, std.Malformed, std.Overflow } {
+/// Explains why the cat cannot come out on this Linux desktop.
+priv fn reason(e: CatError) -> str {
+    match e {
+        .NoDisplay => "il faut une session X11 (Xorg), choisie sur l'ecran de connexion ; Wayland ne permet pas de remplacer le curseur"
+        .ServerRefused => "le serveur X11 a refuse la connexion"
+        .ServerGone => "le serveur X11 s'est arrete"
+        .ServerTooOld => "il manque une extension au serveur X11 (XFIXES, SHAPE ou XInput)"
+        .NoTransparency => "l'ecran ne permet pas la transparence"
+        .BadUsage => "usage: cat_cursor [start | stop | serve]"
+    }
+}
+
+priv fn on_linux(only_stop: bool) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { CatError } {
+    if std.sys.Env.var("WAYLAND_DISPLAY") is .Some(_) { fail .NoDisplay }
+    try { toggle_x11(only_stop)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NoDisplay
+        std.sys.IoError { .. } => fail .ServerGone
+        _ => ?
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, CatError, std.Malformed, std.Overflow } {
     let args = std.os.args()
     let verb = if args.len() > 0 { args[0].clone() } else { "start" }
     if verb == "serve" { return serve()? }
     if verb != "start" && verb != "stop" {
-        std.sys.Stdio.eprintln("usage: cat_cursor [start | stop | serve]")
+        std.sys.Stdio.eprintln(reason(.BadUsage))
         fail .BadUsage
     }
     if std.os.target() is .Windows {
-        provide { Win } { toggle(verb == "stop") }
+        provide { Win } { toggle_windows(verb == "stop") }
     } else {
-        std.sys.Stdio.eprintln("Le chat vit sous Windows : lancez ./build.sh puis dist/cat_cursor.exe")
-        fail .BadUsage
+        match try on_linux(verb == "stop") {
+            .Ok(_) => ()
+            .Err(e) => {
+                std.sys.Stdio.eprintln("cat_cursor : ${reason(e)}")
+                fail e
+            }
+        }
     }
 }

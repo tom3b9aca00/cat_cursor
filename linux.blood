@@ -1,0 +1,371 @@
+namespace cat_cursor
+
+/// Reads little-endian numbers out of the X server's messages.
+priv fn u16_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 }
+priv fn u32_at(b: [u8], at: u64) -> u32 { (u16_at(b, at) | u16_at(b, at + 2) << 16).to_u32() }
+priv fn i16_at(b: [u8], at: u64) -> f64 {
+    let raw = u16_at(b, at).to_f64()
+    if raw >= 32768.0 { raw - 65536.0 } else { raw }
+}
+
+/// Rounds a length up to whole 4 byte words, as the X protocol wants it.
+priv fn padded(len: u64) -> u64 { (len + 3) / 4 * 4 }
+
+/// Low 16 bits of a coordinate that may be negative.
+priv fn coordinate(x: f64) -> u16 { (if x < 0.0 { x + 65536.0 } else { x }).to_u16() }
+
+/// What the X server said about the screen, and the names given to our own objects.
+@derive(Copy)
+priv struct Screen {
+    root: u32
+    /// A visual with transparency.
+    visual: u32
+    window: u32
+    colours: u32
+    brush: u32
+}
+
+/// Everything heard from the server that has not been used yet.
+priv struct Ears {
+    inbox: std.bytes.Bytes
+    /// Number of the input extension, to know its events.
+    input: u8
+    /// What each physical button does: left-handed people swap them.
+    mapping: Vec<u8>
+    /// Buttons pressed since the last look, and notches of the wheel.
+    clicked: u64
+    wheel: f64
+    /// Another cat was started, which means this one must go.
+    evicted: bool
+}
+
+/// The passwords that `Xauthority` file `b` holds for display `number`.
+pub fn cookies(b: [u8], number: str) -> Vec<Vec<u8>> {
+    let found: Vec<Vec<u8>> = []
+    let at: u64 = 2
+    // Each entry: a family, then address, display, kind and password, all with their length.
+    while at + 2 <= b.len() {
+        let parts: Vec<Vec<u8>> = []
+        for _ in 0..4 {
+            if at + 2 > b.len() { return found }
+            let len = b[at].to_u64() << 8 | b[at + 1].to_u64()
+            if at + 2 + len > b.len() { return found }
+            let part: Vec<u8> = []
+            for i in 0..len { part.push(b[at + 2 + i]) }
+            parts.push(move part)
+            at += 2 + len
+        }
+        let ours = parts[1].is_empty() || parts[1] == std.bytes.of_str(number)
+        if ours && parts[2] == std.bytes.of_str("MIT-MAGIC-COOKIE-1") { found.push(parts[3].clone()) }
+        at += 2
+    }
+    found
+}
+
+/// The number in `DISPLAY`, such as 0 in `:0.0`, if the display is on this computer.
+pub fn display_number(display: str) -> Option<str> {
+    let parts = display.split(":")
+    if parts.len() != 2 || !(parts[0] == "" || parts[0] == "unix") { return .None }
+    .Some(parts[1].split(".")[0].clone())
+}
+
+/// Takes the next `len` bytes from the server, waiting for them.
+priv fn take(fd: std.os.Fd, mut inbox: std.bytes.Bytes, len: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, CatError } {
+    while inbox.len() < len {
+        if std.sys.Net.recv(fd, mut inbox)? == 0 { fail .ServerGone }
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { out.push(inbox.byte(i)) }
+    inbox.consume(len)
+    out
+}
+
+/// Introduces us to the server with password `cookie`. Returns its description of the screen,
+/// or nothing if it refuses.
+priv fn greet(fd: std.os.Fd, mut inbox: std.bytes.Bytes, cookie: Vec<u8>) -> Option<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError, CatError } {
+    let kind = if cookie.is_empty() { "" } else { "MIT-MAGIC-COOKIE-1" }
+    let hello = std.bytes.Bytes.new()
+    // "l" announces little-endian numbers; then version 11.0 of the protocol.
+    hello.push_u16_le(0x6C)
+    hello.push_u16_le(11)
+    hello.push_u16_le(0)
+    hello.push_u16_le(kind.len().to_u16())
+    hello.push_u16_le(cookie.len().to_u16())
+    hello.push_u16_le(0)
+    hello.push_str(kind)
+    hello.resize(12 + padded(kind.len()), 0)
+    hello.push_bytes(cookie)
+    hello.resize(padded(hello.len()), 0)
+    std.sys.Net.send(fd, hello.view_of())?
+    let head = take(fd, mut inbox, 8)?
+    let body = take(fd, mut inbox, 4 * u16_at(head, 6))?
+    if head[0] == 1 { .Some(move body) } else { .None }
+}
+
+/// Finds the first screen and its transparent visual in the server's description `b`.
+priv fn read_screen(b: [u8]) -> Option<Screen> {
+    let base = u32_at(b, 4)
+    let at = 32 + padded(u16_at(b, 16)) + 8 * b[21].to_u64()
+    let root = u32_at(b, at)
+    let depths = b[at + 39]
+    at += 40
+    for _ in 0..depths {
+        let visuals = u16_at(b, at + 2)
+        for i in 0..visuals {
+            let v = at + 8 + 24 * i
+            // 32 bits, true colour, with red where our pixels have it.
+            if b[at] == 32 && b[v + 4] == 4 && u32_at(b, v + 8) == 0xFF0000 {
+                return .Some(Screen { root: root, visual: u32_at(b, v), window: base + 1, colours: base + 2, brush: base + 3 })
+            }
+        }
+        at += 8 + 24 * visuals
+    }
+    .None
+}
+
+/// Starts a request: `code`, a detail, and its length counting `words` words after the first.
+priv fn request(mut out: std.bytes.Bytes, code: u8, detail: u8, words: u64) {
+    out.push_byte(code)
+    out.push_byte(detail)
+    out.push_u16_le((1 + words).to_u16())
+}
+
+/// A request made of whole words only.
+priv fn ask(mut out: std.bytes.Bytes, code: u8, detail: u8, words: Vec<u32>) {
+    request(mut out, code, detail, words.len())
+    for i in 0..words.len() { out.push_u32_le(words[i]) }
+}
+
+/// Sends `out`, then waits for the answer to its last request. Notes the events that come before.
+priv fn answer(fd: std.os.Fd, mut ears: Ears, out: std.bytes.Bytes) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, CatError } {
+    std.sys.Net.send(fd, out.view_of())?
+    loop {
+        let m = take(fd, mut ears.inbox, 32)?
+        let kind = m[0] & 127
+        if kind == 1 || kind == 35 {
+            let rest = take(fd, mut ears.inbox, 4 * u32_at(m, 4).to_u64())?
+            for i in 0..rest.len() { m.push(rest[i]) }
+        }
+        if kind == 0 { fail .ServerRefused }
+        if kind == 1 { return m }
+        if kind == 29 { ears.evicted = true }
+        if kind == 35 && m[1] == ears.input && u16_at(m, 8) == 15 { hear_press(mut ears, u32_at(m, 16).to_u64()) }
+    }
+}
+
+/// Notes a press of physical button `button`; the wheel's notches are buttons 4 and 5.
+priv fn hear_press(mut ears: Ears, button: u64) {
+    if button == 0 { return }
+    let role = if button <= ears.mapping.len() { ears.mapping[button - 1].to_u64() } else { button }
+    if role == 1 { ears.clicked = ears.clicked | LEFT_BUTTON }
+    if role == 3 { ears.clicked = ears.clicked | RIGHT_BUTTON }
+    if role == 4 { ears.wheel += 1.0 }
+    if role == 5 { ears.wheel -= 1.0 }
+}
+
+/// Number the server gave to extension `name`.
+priv fn extension(fd: std.os.Fd, mut ears: Ears, name: str) -> u8 needs { std.sys.Net } fails { std.sys.IoError, CatError } {
+    let reply = answer(fd, mut ears, named(98, 0, name))?
+    if reply[8] == 0 { fail .ServerTooOld }
+    reply[9]
+}
+
+/// Number of the word `name`, as X calls the things shared between programs.
+priv fn atom(fd: std.os.Fd, mut ears: Ears, name: str) -> u32 needs { std.sys.Net } fails { std.sys.IoError, CatError } {
+    let reply = answer(fd, mut ears, named(16, 0, name))?
+    u32_at(reply, 8)
+}
+
+priv fn named(code: u8, detail: u8, name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    request(mut out, code, detail, 1 + padded(name.len()) / 4)
+    out.push_u32_le(name.len().to_u32())
+    out.push_str(name)
+    out.resize(padded(out.len()), 0)
+    out
+}
+
+/// The window that owns `selection`, 0 for none.
+priv fn owner(fd: std.os.Fd, mut ears: Ears, selection: u32) -> u32 needs { std.sys.Net } fails { std.sys.IoError, CatError } {
+    let out = std.bytes.Bytes.new()
+    ask(mut out, 23, 0, [selection])
+    let reply = answer(fd, mut ears, out)?
+    u32_at(reply, 8)
+}
+
+/// Where the pointer is, and the buttons that are down.
+priv fn pointer(fd: std.os.Fd, mut ears: Ears, root: u32) -> (f64, f64, u64) needs { std.sys.Net } fails { std.sys.IoError, CatError } {
+    let out = std.bytes.Bytes.new()
+    ask(mut out, 38, 0, [root])
+    let r = answer(fd, mut ears, out)?
+    let down = u16_at(r, 24)
+    let left = if down & 0x100 != 0 { LEFT_BUTTON } else { 0 }
+    let right = if down & 0x400 != 0 { RIGHT_BUTTON } else { 0 }
+    (i16_at(r, 16), i16_at(r, 18), left + right)
+}
+
+/// Puts `picture` in the window: X wants colours already darkened by their transparency.
+priv fn paint(mut out: std.bytes.Bytes, s: Screen, picture: Picture) {
+    request(mut out, 72, 2, 5 + SIDE * SIDE)
+    out.push_u32_le(s.window)
+    out.push_u32_le(s.brush)
+    out.push_u16_le(SIDE.to_u16())
+    out.push_u16_le(SIDE.to_u16())
+    out.push_u32_le(0)
+    out.push_u32_le(32 << 8)
+    for i in 0..picture.pixels.len() { out.push_u32_le(darkened(picture.pixels[i])) }
+}
+
+/// Multiplies the colours of an `0xAARRGGBB` pixel by its opacity.
+pub fn darkened(pixel: u32) -> u32 {
+    let a = pixel >> 24
+    let red = ((pixel >> 16 & 255) * a + 127) / 255
+    let green = ((pixel >> 8 & 255) * a + 127) / 255
+    let blue = ((pixel & 255) * a + 127) / 255
+    a << 24 | red << 16 | green << 8 | blue
+}
+
+/// Cuts the window along the cat's outline, for desktops that cannot show transparency.
+priv fn cut_out(mut out: std.bytes.Bytes, shape: u8, s: Screen, picture: Picture) {
+    let runs: Vec<(u64, u64, u64)> = []
+    for y in 0..SIDE {
+        let from = SIDE
+        for x in 0..SIDE + 1 {
+            let solid = x < SIDE && picture.pixels[y * SIDE + x] >> 24 > 127
+            if solid && from == SIDE { from = x }
+            if !solid && from < SIDE {
+                runs.push((from, y, x - from))
+                from = SIDE
+            }
+        }
+    }
+    request(mut out, shape, 1, 3 + 2 * runs.len())
+    out.push_u32_le(0)
+    out.push_u32_le(s.window)
+    out.push_u32_le(0)
+    for i in 0..runs.len() {
+        let (x, y, width) = runs[i]
+        out.push_u16_le(x.to_u16())
+        out.push_u16_le(y.to_u16())
+        out.push_u16_le(width.to_u16())
+        out.push_u16_le(1)
+    }
+}
+
+/// Moves the window's corner to (`x`, `y`) and keeps it above the others.
+priv fn place(mut out: std.bytes.Bytes, s: Screen, x: f64, y: f64) {
+    ask(mut out, 12, 0, [s.window, 0x43, coordinate(x).to_u32(), coordinate(y).to_u32(), 0])
+}
+
+/// Connects to the X server of display `number`, trying each password in turn.
+priv fn connect(number: str, mut inbox: std.bytes.Bytes) -> (std.os.Fd, Screen) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, CatError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let file = std.sys.Env.var("XAUTHORITY") ?? "$home/.Xauthority"
+    let known = try { cookies(std.sys.Fs.read_regular_bounded(file, 1000000)?.view_of(), number) } catch { std.sys.IoError { .. } => [] }
+    // Many servers need no password from the person at the keyboard.
+    known.push([])
+    for i in 0..known.len() {
+        let fd = std.sys.Unix.connect("/tmp/.X11-unix/X$number")?
+        errdefer std.sys.Net.close_quiet(move fd)
+        inbox.clear()
+        if greet(fd, mut inbox, known[i])? is .Some(description) {
+            let .Some(screen) = read_screen(description.view_of()) else { fail .NoTransparency }
+            return (move fd, screen)
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    fail .ServerRefused
+}
+
+/// Lets the cat out on an X11 desktop, or calls it back if it is already out. The server shows
+/// the user's own cursor again by itself as soon as this program ends, however it ends.
+pub fn toggle_x11(only_stop: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, CatError } {
+    let .Some(number) = display_number(std.sys.Env.var("DISPLAY") ?? "") else { fail .NoDisplay }
+    let ears = Ears { inbox: std.bytes.Bytes.new(), input: 0, mapping: [], clicked: 0, wheel: 0.0, evicted: false }
+    let (fd, s) = connect(number, mut ears.inbox)?
+    defer std.sys.Net.close_quiet(move fd)
+    // The running cat owns this name. Taking it away tells that cat to leave.
+    let name = atom(fd, mut ears, "_CAT_CURSOR")?
+    let running = owner(fd, mut ears, name)? != 0
+    if only_stop && !running { return }
+    let out = std.bytes.Bytes.new()
+    ask(mut out, 78, 0, [s.colours, s.root, s.visual])
+    // An unmanaged window, transparent, that starts off the screen.
+    let corner = coordinate(-200.0).to_u32()
+    let size = SIDE.to_u32()
+    ask(mut out, 1, 32, [s.window, s.root, corner << 16 | corner, size << 16 | size, 1 << 16, s.visual, 0x220A, 0, 0, 1, s.colours])
+    ask(mut out, 22, 0, [s.window, name, 0])
+    if running {
+        ask(mut out, 23, 0, [name])
+        let _ = answer(fd, mut ears, out)?
+        return
+    }
+    ask(mut out, 55, 0, [s.brush, s.window, 0])
+    ask(mut out, 117, 0, [])
+    let mapping = answer(fd, mut ears, out)?
+    for i in 0..mapping[1].to_u64() { ears.mapping.push(mapping[32 + i]) }
+    let fixes = extension(fd, mut ears, "XFIXES")?
+    let shape = extension(fd, mut ears, "SHAPE")?
+    ears.input = extension(fd, mut ears, "XInputExtension")?
+    out.clear()
+    // Version 2.2 of the input extension, then presses of any button in any window.
+    ask(mut out, ears.input, 47, [2 << 16 | 2])
+    let _ = answer(fd, mut ears, out)?
+    out.clear()
+    ask(mut out, ears.input, 46, [s.root, 1, 1 << 16 | 1, 1 << 15])
+    // Clicks go through the window: the part of it that takes them is empty.
+    ask(mut out, shape, 1, [2 << 8, s.window, 0])
+    ask(mut out, 8, 0, [s.window])
+    // The version must be asked before the cursor can be hidden.
+    ask(mut out, fixes, 0, [4, 0])
+    let _ = answer(fd, mut ears, out)?
+    out.clear()
+    ask(mut out, fixes, 29, [s.root])
+    std.sys.Net.send(fd, out.view_of())?
+    walk(fd, mut ears, s, shape)?
+}
+
+/// Milliseconds on a clock that never goes back.
+priv fn clock_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
+
+/// Draws the cat under the pointer until another cat takes its place.
+priv fn walk(fd: std.os.Fd, mut ears: Ears, s: Screen, shape: u8) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, CatError } {
+    // Whoever owns this name blends transparent windows. It can start or stop at any time.
+    let blender = atom(fd, mut ears, "_NET_WM_CM_S0")?
+    let blended = false
+    let motion = standing()
+    let (last_x, last_y, _) = pointer(fd, mut ears, s.root)?
+    ears.clicked = 0
+    let then = clock_now() - 16.0
+    let moved = then
+    let frames: u64 = 0
+    while !ears.evicted {
+        let start = clock_now()
+        let (x, y, down) = pointer(fd, mut ears, s.root)?
+        let buttons = down | ears.clicked
+        let wheel = ears.wheel
+        ears.clicked = 0
+        ears.wheel = 0.0
+        if x != last_x || y != last_y || buttons != 0 || wheel != 0.0 { moved = start }
+        advance(mut motion, x - last_x, y - last_y, std.f64.clamp(start - then, 1.0, 200.0) / 1000.0, buttons, wheel)
+        last_x = x
+        last_y = y
+        then = start
+        let picture = render(motion.body.at, posture(motion))
+        let out = std.bytes.Bytes.new()
+        if frames % 60 == 0 {
+            blended = owner(fd, mut ears, blender)? != 0
+            // Gives the window its full square back.
+            if blended { ask(mut out, shape, 2, [0, s.window, 0, 0]) }
+        }
+        frames += 1
+        if !blended { cut_out(mut out, shape, s, picture) }
+        paint(mut out, s, picture)
+        // The pointer moved on during the drawing: the cat goes where it is now.
+        let (at_x, at_y, _) = pointer(fd, mut ears, s.root)?
+        place(mut out, s, at_x - picture.hot_x.to_f64(), at_y - picture.hot_y.to_f64())
+        std.sys.Net.send(fd, out.view_of())?
+        let rest = std.f64.max(pace(start - moved) - (clock_now() - start), 1.0)
+        std.sys.Clock.sleep(std.time.millis(rest.to_i64()))
+    }
+}

@@ -249,3 +249,29 @@ test "wheel messages read as signed notches" {
     assert wheel_notches(136, 255) == -1.0
     assert wheel_notches(0, 0) == 0.0
 }
+
+test "the X11 display and its password are found" {
+    assert display_number(":0") == Option.Some("0")
+    assert display_number("unix:12.0") == Option.Some("12")
+    assert display_number("far.example:0") == Option.None
+    assert display_number("") == Option.None
+    let file = std.bytes.Bytes.new()
+    for number in ["1", "0"] {
+        file.push_u16_be(256)
+        for part in ["pc", number.clone(), "MIT-MAGIC-COOKIE-1", "secret$number"] {
+            file.push_u16_be(part.len().to_u16())
+            file.push_str(part)
+        }
+    }
+    let found = cookies(file.view_of(), "0")
+    assert found.len() == 1
+    assert found[0] == std.bytes.of_str("secret0")
+    // A file cut short is not an error.
+    assert cookies(file.view_of()[0..file.len() - 1], "0").len() == 0
+}
+
+test "transparent pixels are darkened for X11" {
+    assert darkened(0xFFEDB533) == 0xFFEDB533
+    assert darkened(0x80FFFFFF) == 0x80808080
+    assert darkened(0x00FFFFFF) == 0
+}

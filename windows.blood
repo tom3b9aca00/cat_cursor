@@ -153,16 +153,13 @@ priv fn play(stop: u64) needs { Win } {
         advance(mut motion, dx, dy, std.f64.clamp(start - then, 1.0, 200.0) / 1000.0, buttons, wheel)
         then = start
         if !show(encode_frame(render(motion.body.at, posture(motion)))) { return }
-        // Once the cat has settled, breathing and tail wagging need fewer pictures.
-        let still_for = start - moved
-        let pace = if still_for > 10000.0 { 66.0 } else if still_for > 5000.0 { 40.0 } else { 16.0 }
-        let rest = std.f64.max(pace - (now() - start), 1.0)
+        let rest = std.f64.max(pace(start - moved) - (now() - start), 1.0)
         if Win.wait(stop, rest.to_u32()) != TIMED_OUT { return }
     }
 }
 
 /// Lets the cat out, or calls it back if it is already out.
-pub fn toggle(only_stop: bool) needs { Win } {
+pub fn toggle_windows(only_stop: bool) needs { Win } {
     let _ = Win.set_dpi_aware()
     let running = Win.create_mutex(0, 0, c"cat_cursor_running")
     let stop = Win.create_event(0, 1, 0, c"cat_cursor_stop")
