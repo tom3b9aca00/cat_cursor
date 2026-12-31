@@ -2,7 +2,7 @@ namespace cat_cursor
 
 /// Encodes a picture as a 32-bit Windows `.cur` file.
 pub fn encode_cursor(picture: Picture) -> Vec<u8> {
-    let side = SIDE
+    let side = picture.side
     let mask_stride = (side + 31) / 32 * 4
     let pixels = side * side * 4
     let out = std.bytes.Bytes.new()
@@ -29,7 +29,7 @@ pub fn encode_cursor(picture: Picture) -> Vec<u8> {
         let y = side - 1 - row
         for x in 0..side { out.push_u32_le(picture.pixels[y * side + x]) }
     }
-    // One bit per pixel, set where the picture is fully transparent. `SIDE` is a multiple of
+    // One bit per pixel, set where the picture is fully transparent. The side is a multiple of
     // 32, so rows need no padding.
     for row in 0..side {
         for group in 0..mask_stride {
@@ -45,7 +45,7 @@ pub fn encode_cursor(picture: Picture) -> Vec<u8> {
 }
 
 /// Encodes a picture as Windows takes it from memory (`CreateIconFromResourceEx`): the click
-/// point, then the same bitmap as the file. Every picture gives `FRAME_BYTES` bytes.
+/// point, then the same bitmap as the file. A cat gives `FRAME_BYTES` bytes.
 pub fn encode_frame(picture: Picture) -> Vec<u8> {
     let file = encode_cursor(picture)
     let out = file.slice(10, 14)
@@ -53,4 +53,4 @@ pub fn encode_frame(picture: Picture) -> Vec<u8> {
     out
 }
 
-pub const FRAME_BYTES: u64 = 38060
+pub const FRAME_BYTES: u64 = 67628

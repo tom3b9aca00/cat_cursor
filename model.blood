@@ -55,6 +55,12 @@ pub struct Posture {
     pub rear: f64
     /// Chest down and paws stretched out in front (0 to 1).
     pub bow: f64
+    /// Front paws holding what the pointer drags (0 to 1).
+    pub grab: f64
+    /// Size of the whole cat, 1 when it is not on a menu.
+    pub size: f64
+    /// How far the ring of the last click has spread (0 to 1, from 1 on there is none).
+    pub ripple: f64
     /// Dizzy from spinning (0 to 1): spirals for eyes, which have turned by `swirl` radians.
     pub daze: f64
     pub swirl: f64
@@ -77,8 +83,8 @@ pub struct Cat {
     pub open: f64
     pub dazed: bool
     pub swirl: f64
-    /// Middle of the body, which stays put in the picture.
-    pub middle: Vec3
+    /// Point of the ground that the cat puts on the pointer: just before its front paws.
+    pub toes: Vec3
 }
 
 pub fn limb(a: Vec3, b: Vec3, ra: f64, rb: f64) -> Limb {
@@ -206,7 +212,13 @@ pub fn build(p: Posture) -> Cat {
         let ahead = bend_head(p, 0.27, -0.02 - 0.035 * p.sleep, 0.16 * side)
         eyes.push(on_surface(fur, head, normalize(add_scaled(ahead, head, -1.0))))
     }
-    Cat { fur: move fur, eyes: move eyes, open: p.eyes, dazed: p.daze > 0.5, swirl: p.swirl, middle: tipped(p, ball_centre()) }
+    Cat { fur: move fur, eyes: move eyes, open: p.eyes, dazed: p.daze > 0.5, swirl: p.swirl, toes: vec3(toes(p), 0.0, 0.0) }
+}
+
+/// How far forward the pointer is: at the toes, or under the body when that turns or rolls.
+pub fn toes(p: Posture) -> f64 {
+    let front = 0.24 + 0.4 * p.bow + 0.2 * p.sleep
+    front + (-0.2 - front) * std.f64.max(p.ball, p.daze)
 }
 
 /// Where a pat takes the paw: forward of its place, above the ground, and how much the pat
@@ -217,10 +229,10 @@ pub fn pat(at: f64) -> (f64, f64, f64) {
     if at < 1.0 { return (0.3 * at, 0.62 * std.f64.sin(at * std.f64.HALF_PI), std.f64.min(at * 2.0, 1.0)) }
     if at < 2.0 {
         let u = at - 1.0
-        return (0.3 + 0.2 * u, 0.62 * (1.0 - u * u), 1.0)
+        return (0.3 - 0.1 * u, 0.62 * (1.0 - u * u), 1.0)
     }
     let u = at - 2.0
-    (0.5 * (1.0 - u), 0.1 * std.f64.sin(u * std.f64.PI), 1.0 - u * u)
+    (0.2 * (1.0 - u), 0.1 * std.f64.sin(u * std.f64.PI), 1.0 - u * u)
 }
 
 /// Adds a leg and its paw, which rests under (`x`, `z`), lands at `lands` and pats at `pats`.
@@ -229,7 +241,9 @@ priv fn push_leg(mut fur: Vec<Limb>, p: Posture, x: f64, z: f64, lands: f64, pat
     let t = turns - std.f64.floor(turns)
     // Part of the cycle the paw spends on the ground: most of it walking, little galloping.
     let ground = 0.6 - 0.28 * p.run
-    let reach = p.stride * (0.2 + 0.05 * p.run)
+    // Paws that hold something do not walk.
+    let free = if x > -0.3 { 1.0 - p.grab } else { 1.0 }
+    let reach = free * p.stride * (0.2 + 0.05 * p.run)
     let ahead = 0.0
     let lift = 0.0
     if t < ground {
@@ -238,7 +252,7 @@ priv fn push_leg(mut fur: Vec<Limb>, p: Posture, x: f64, z: f64, lands: f64, pat
     } else {
         let u = (t - ground) / (1.0 - ground)
         ahead = reach * (2.0 * u * u * (3.0 - 2.0 * u) - 1.0)
-        lift = p.stride * (0.09 + 0.05 * p.run) * std.f64.sin(std.f64.PI * u)
+        lift = free * p.stride * (0.09 + 0.05 * p.run) * std.f64.sin(std.f64.PI * u)
     }
     // On its back, the paws spread and paddle in the air.
     let down = fallen(p)
@@ -249,7 +263,7 @@ priv fn push_leg(mut fur: Vec<Limb>, p: Posture, x: f64, z: f64, lands: f64, pat
     let hip = hold(p, bend(p, x, 0.45, 0.8 * z), if x < -0.3 { vec3(-0.36, 0.24, 1.1 * z) } else { vec3(-0.02, 0.5, 0.7 * z) }, vec3(x * 0.8, 0.2, z * 0.6), vec3(0.05 + 0.2 * x, -0.1, 0.5 * z))
     let (out, up, much) = pat(pats)
     // Striking with both, it throws its paws up and apart, clear of the body.
-    foot = add_scaled(foot, add_scaled(vec3(x + out, 0.095 + up * (1.0 + 0.6 * p.rear), z * (0.75 + 2.1 * p.rear)), foot, -1.0), much * (1.0 - p.ball) * (1.0 - p.daze))
+    foot = add_scaled(foot, add_scaled(vec3(x + out, 0.095 + up * (1.0 + 0.6 * p.rear), z * (0.75 + 2.1 * p.rear)), foot, -1.0), much * (1.0 - p.ball) * (1.0 - p.daze) * (1.0 - p.grab))
     // The leg narrows to the ankle, then the paw spreads forward.
     fur.push(limb(hip, foot, 0.17, 0.08))
     fur.push(limb(foot, vec3(foot.x + 0.075, foot.y - 0.003, foot.z), 0.09, 0.085))

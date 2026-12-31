@@ -21,6 +21,8 @@ priv struct Screen {
     /// A visual with transparency.
     visual: u32
     window: u32
+    /// The small window of the dot, which stands for the pointer.
+    dot: u32
     colours: u32
     brush: u32
 }
@@ -115,7 +117,7 @@ priv fn read_screen(b: [u8]) -> Option<Screen> {
             let v = at + 8 + 24 * i
             // 32 bits, true colour, with red where our pixels have it.
             if b[at] == 32 && b[v + 4] == 4 && u32_at(b, v + 8) == 0xFF0000 {
-                return .Some(Screen { root: root, visual: u32_at(b, v), window: base + 1, colours: base + 2, brush: base + 3 })
+                return .Some(Screen { root: root, visual: u32_at(b, v), window: base + 1, dot: base + 4, colours: base + 2, brush: base + 3 })
             }
         }
         at += 8 + 24 * visuals
@@ -193,24 +195,36 @@ priv fn owner(fd: std.os.Fd, mut ears: Ears, selection: u32) -> u32 needs { std.
     u32_at(reply, 8)
 }
 
-/// Where the pointer is, and the buttons that are down.
-priv fn pointer(fd: std.os.Fd, mut ears: Ears, root: u32) -> (f64, f64, u64) needs { std.sys.Net } fails { std.sys.IoError, CatError } {
+/// Where the pointer is, the buttons that are down, and the window under it, 0 for none.
+priv fn pointer(fd: std.os.Fd, mut ears: Ears, root: u32) -> (f64, f64, u64, u32) needs { std.sys.Net } fails { std.sys.IoError, CatError } {
     let out = std.bytes.Bytes.new()
     ask(mut out, 38, 0, [root])
     let r = answer(fd, mut ears, out)?
     let down = u16_at(r, 24)
     let left = if down & 0x100 != 0 { LEFT_BUTTON } else { 0 }
     let right = if down & 0x400 != 0 { RIGHT_BUTTON } else { 0 }
-    (i16_at(r, 16), i16_at(r, 18), left + right)
+    (i16_at(r, 16), i16_at(r, 18), left + right, u32_at(r, 12))
 }
 
-/// Puts `picture` in the window: X wants colours already darkened by their transparency.
-priv fn paint(mut out: std.bytes.Bytes, s: Screen, picture: Picture) {
-    request(mut out, 72, 2, 5 + SIDE * SIDE)
-    out.push_u32_le(s.window)
+/// Whether `window` is a menu, a list or the like: those are not managed by the desktop.
+priv fn is_popup(fd: std.os.Fd, mut ears: Ears, window: u32) -> bool needs { std.sys.Net } fails { std.sys.IoError, CatError } {
+    if window == 0 { return false }
+    let out = std.bytes.Bytes.new()
+    ask(mut out, 3, 0, [window])
+    try { answer(fd, mut ears, out)?[27] == 1 } catch {
+        // It closed in the meantime.
+        CatError.ServerRefused => false
+        _ => ?
+    }
+}
+
+/// Puts `picture` in `window`: X wants colours already darkened by their transparency.
+priv fn paint(mut out: std.bytes.Bytes, s: Screen, window: u32, picture: Picture) {
+    request(mut out, 72, 2, 5 + picture.side * picture.side)
+    out.push_u32_le(window)
     out.push_u32_le(s.brush)
-    out.push_u16_le(SIDE.to_u16())
-    out.push_u16_le(SIDE.to_u16())
+    out.push_u16_le(picture.side.to_u16())
+    out.push_u16_le(picture.side.to_u16())
     out.push_u32_le(0)
     out.push_u32_le(32 << 8)
     for i in 0..picture.pixels.len() { out.push_u32_le(darkened(picture.pixels[i])) }
@@ -225,23 +239,24 @@ pub fn darkened(pixel: u32) -> u32 {
     a << 24 | red << 16 | green << 8 | blue
 }
 
-/// Cuts the window along the cat's outline, for desktops that cannot show transparency.
-priv fn cut_out(mut out: std.bytes.Bytes, shape: u8, s: Screen, picture: Picture) {
+/// Cuts `window` along the outline of `picture`, for desktops that cannot show transparency.
+priv fn cut_out(mut out: std.bytes.Bytes, shape: u8, window: u32, picture: Picture) {
+    let side = picture.side
     let runs: Vec<(u64, u64, u64)> = []
-    for y in 0..SIDE {
-        let from = SIDE
-        for x in 0..SIDE + 1 {
-            let solid = x < SIDE && picture.pixels[y * SIDE + x] >> 24 > 127
-            if solid && from == SIDE { from = x }
-            if !solid && from < SIDE {
+    for y in 0..side {
+        let from = side
+        for x in 0..side + 1 {
+            let solid = x < side && picture.pixels[y * side + x] >> 24 > 127
+            if solid && from == side { from = x }
+            if !solid && from < side {
                 runs.push((from, y, x - from))
-                from = SIDE
+                from = side
             }
         }
     }
     request(mut out, shape, 1, 3 + 2 * runs.len())
     out.push_u32_le(0)
-    out.push_u32_le(s.window)
+    out.push_u32_le(window)
     out.push_u32_le(0)
     for i in 0..runs.len() {
         let (x, y, width) = runs[i]
@@ -252,9 +267,9 @@ priv fn cut_out(mut out: std.bytes.Bytes, shape: u8, s: Screen, picture: Picture
     }
 }
 
-/// Moves the window's corner to (`x`, `y`) and keeps it above the others.
-priv fn place(mut out: std.bytes.Bytes, s: Screen, x: f64, y: f64) {
-    ask(mut out, 12, 0, [s.window, 0x43, coordinate(x).to_u32(), coordinate(y).to_u32(), 0])
+/// Moves the corner of `window` to (`x`, `y`) and keeps it above the others.
+priv fn place(mut out: std.bytes.Bytes, window: u32, x: f64, y: f64) {
+    ask(mut out, 12, 0, [window, 0x43, coordinate(x).to_u32(), coordinate(y).to_u32(), 0])
 }
 
 /// Connects to the X server of display `number`, trying each password in turn.
@@ -290,10 +305,12 @@ pub fn toggle_x11(only_stop: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Fs
     if only_stop && !running { return }
     let out = std.bytes.Bytes.new()
     ask(mut out, 78, 0, [s.colours, s.root, s.visual])
-    // An unmanaged window, transparent, that starts off the screen.
+    // Unmanaged windows, transparent, that start off the screen.
     let corner = coordinate(-200.0).to_u32()
-    let size = SIDE.to_u32()
-    ask(mut out, 1, 32, [s.window, s.root, corner << 16 | corner, size << 16 | size, 1 << 16, s.visual, 0x220A, 0, 0, 1, s.colours])
+    for (window, side) in [(s.window, SIDE), (s.dot, spot().side)] {
+        let size = side.to_u32()
+        ask(mut out, 1, 32, [window, s.root, corner << 16 | corner, size << 16 | size, 1 << 16, s.visual, 0x220A, 0, 0, 1, s.colours])
+    }
     ask(mut out, 22, 0, [s.window, name, 0])
     if running {
         ask(mut out, 23, 0, [name])
@@ -313,9 +330,11 @@ pub fn toggle_x11(only_stop: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Fs
     let _ = answer(fd, mut ears, out)?
     out.clear()
     ask(mut out, ears.input, 46, [s.root, 1, 1 << 16 | 1, 1 << 15])
-    // Clicks go through the window: the part of it that takes them is empty.
-    ask(mut out, shape, 1, [2 << 8, s.window, 0])
-    ask(mut out, 8, 0, [s.window])
+    // Clicks go through the windows: the part of them that takes clicks is empty.
+    for window in [s.window, s.dot] {
+        ask(mut out, shape, 1, [2 << 8, window, 0])
+        ask(mut out, 8, 0, [window])
+    }
     // The version must be asked before the cursor can be hidden.
     ask(mut out, fixes, 0, [4, 0])
     let _ = answer(fd, mut ears, out)?
@@ -328,44 +347,58 @@ pub fn toggle_x11(only_stop: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Fs
 /// Milliseconds on a clock that never goes back.
 priv fn clock_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
 
-/// Draws the cat under the pointer until another cat takes its place.
+/// Draws the dot on the pointer and the cat that runs after it, until another cat takes over.
 priv fn walk(fd: std.os.Fd, mut ears: Ears, s: Screen, shape: u8) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, CatError } {
     // Whoever owns this name blends transparent windows. It can start or stop at any time.
     let blender = atom(fd, mut ears, "_NET_WM_CM_S0")?
     let blended = false
+    let mark = spot()
     let motion = standing()
-    let (last_x, last_y, _) = pointer(fd, mut ears, s.root)?
+    let (last_x, last_y, _, _) = pointer(fd, mut ears, s.root)?
+    motion.x.at = last_x
+    motion.y.at = last_y
     ears.clicked = 0
     let then = clock_now() - 16.0
     let moved = then
     let frames: u64 = 0
     while !ears.evicted {
         let start = clock_now()
-        let (x, y, down) = pointer(fd, mut ears, s.root)?
-        let buttons = down | ears.clicked
-        let wheel = ears.wheel
+        let (x, y, down, under) = pointer(fd, mut ears, s.root)?
+        let mouse = Mouse { x: x, y: y, buttons: down | ears.clicked, wheel: ears.wheel, menu: is_popup(fd, mut ears, under)? }
         ears.clicked = 0
         ears.wheel = 0.0
-        if x != last_x || y != last_y || buttons != 0 || wheel != 0.0 { moved = start }
-        advance(mut motion, x - last_x, y - last_y, std.f64.clamp(start - then, 1.0, 200.0) / 1000.0, buttons, wheel)
+        if x != last_x || y != last_y || mouse.buttons != 0 || mouse.wheel != 0.0 { moved = start }
         last_x = x
         last_y = y
+        chase(mut motion, mouse, std.f64.clamp(start - then, 1.0, 200.0) / 1000.0)
         then = start
-        let picture = render(motion.body.at, posture(motion))
+        // The dot does not wait for the cat to be drawn.
         let out = std.bytes.Bytes.new()
+        put_dot(mut out, s, mark, x, y)
+        std.sys.Net.send(fd, out.view_of())?
+        let picture = render(motion.body.at, posture(motion))
+        out.clear()
         if frames % 60 == 0 {
             blended = owner(fd, mut ears, blender)? != 0
             // Gives the window its full square back.
             if blended { ask(mut out, shape, 2, [0, s.window, 0, 0]) }
+            if blended { ask(mut out, shape, 2, [0, s.dot, 0, 0]) } else { cut_out(mut out, shape, s.dot, mark) }
+            paint(mut out, s, s.dot, mark)
         }
         frames += 1
-        if !blended { cut_out(mut out, shape, s, picture) }
-        paint(mut out, s, picture)
-        // The pointer moved on during the drawing: the cat goes where it is now.
-        let (at_x, at_y, _) = pointer(fd, mut ears, s.root)?
-        place(mut out, s, at_x - picture.hot_x.to_f64(), at_y - picture.hot_y.to_f64())
+        if !blended { cut_out(mut out, shape, s.window, picture) }
+        paint(mut out, s, s.window, picture)
+        place(mut out, s.window, std.f64.floor(motion.x.at + 0.5) - picture.hot_x.to_f64(), std.f64.floor(motion.y.at + 0.5) - picture.hot_y.to_f64())
+        // The pointer moved on during the drawing.
+        let (at_x, at_y, _, _) = pointer(fd, mut ears, s.root)?
+        put_dot(mut out, s, mark, at_x, at_y)
         std.sys.Net.send(fd, out.view_of())?
         let rest = std.f64.max(pace(start - moved) - (clock_now() - start), 1.0)
         std.sys.Clock.sleep(std.time.millis(rest.to_i64()))
     }
+}
+
+/// Puts the middle of the dot exactly on (`x`, `y`), above the cat.
+priv fn put_dot(mut out: std.bytes.Bytes, s: Screen, mark: Picture, x: f64, y: f64) {
+    place(mut out, s.dot, x - mark.hot_x.to_f64(), y - mark.hot_y.to_f64())
 }

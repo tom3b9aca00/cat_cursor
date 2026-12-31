@@ -5,12 +5,11 @@ priv fn rest() -> Posture {
     Posture {
         phase: 0.0, stride: 0.0, run: 0.0, lean: 0.0, roll: 0.0, squash: 0.0, stretch: 0.0, head: 0.0
         tail1: 0.0, tail2: 0.0, tail3: 0.0, ears: 0.0, eyes: 1.0, breath: 0.0, sit: 0.0, side: 1.0, sleep: 0.0, nap: 0.0, ball: 0.0, spin: 0.0, pat_left: 0.0, pat_right: 0.0
-        rear: 0.0, bow: 0.0, daze: 0.0, swirl: 0.0, tip: 0.0
+        rear: 0.0, bow: 0.0, grab: 0.0, size: 1.0, ripple: 1.0, daze: 0.0, swirl: 0.0, tip: 0.0
     }
 }
 
 priv fn is_whole(picture: Picture) -> bool {
-    if picture.pixels[picture.hot_y * SIDE + picture.hot_x] >> 24 != 255 { return false }
     for i in 0..SIDE {
         if picture.pixels[i] >> 24 > 127 || picture.pixels[(SIDE - 1) * SIDE + i] >> 24 > 127 { return false }
         if picture.pixels[i * SIDE] >> 24 > 127 || picture.pixels[i * SIDE + SIDE - 1] >> 24 > 127 { return false }
@@ -18,7 +17,7 @@ priv fn is_whole(picture: Picture) -> bool {
     true
 }
 
-test "walking and galloping cats fit the cursor and click on the cat" {
+test "walking and galloping cats fit the picture" {
     for heading in 0..8 {
         for step in 0..8 {
             let p = rest()
@@ -75,7 +74,7 @@ test "joints are rounded" {
 
 test "encoded pictures have the declared size" {
     let pixels: Vec<u32> = Vec.filled(SIDE * SIDE, 0)
-    let picture = Picture { pixels: move pixels, hot_x: 5, hot_y: 7 }
+    let picture = Picture { pixels: move pixels, side: SIDE, hot_x: 5, hot_y: 7 }
     let file = encode_cursor(picture)
     assert file.len() == 22 + 40 + SIDE * SIDE * 4 + SIDE / 8 * SIDE
     assert file[10] == 5
@@ -276,17 +275,60 @@ test "transparent pixels are darkened for X11" {
     assert darkened(0x00FFFFFF) == 0
 }
 
-test "the arrow shows where clicks land, whatever the cat does" {
-    for heading in 0..8 {
-        let p = rest()
-        p.ball = (heading % 2).to_f64()
-        let picture = render(heading.to_f64() * std.f64.PI / 4.0, p)
-        assert picture.hot_x == HOT
-        assert picture.hot_y == HOT
-        // Dark on the clicking pixel, nothing beyond it, white just inside the arrow.
-        assert picture.pixels[HOT * SIDE + HOT] == 0xFF000000
-        assert picture.pixels[HOT] >> 24 < 128
-        assert picture.pixels[HOT * SIDE] >> 24 < 128
-        assert picture.pixels[(HOT + 9) * SIDE + HOT + 3] == 0xFFFFFFFF
+test "the middle of the dot is where clicks land" {
+    let d = spot()
+    for k in 0u64..5 {
+        for (dx, dy) in [(k, 0u64), (0u64, k)] {
+            let here = d.pixels[(d.hot_y + dy) * d.side + d.hot_x + dx]
+            assert here == d.pixels[(d.hot_y - dy) * d.side + d.hot_x - dx]
+            assert here >> 24 == 255
+        }
     }
+    assert encode_frame(d).len() == 4 + 40 + d.side * d.side * 4 + d.side / 8 * d.side
+}
+
+priv fn mouse(x: f64, y: f64, buttons: u64, menu: bool) -> Mouse { Mouse { x: x, y: y, buttons: buttons, wheel: 0.0, menu: menu } }
+
+test "the cat runs after the pointer and stops on it" {
+    let m = standing()
+    chase(mut m, mouse(900.0, -400.0, 0, false), 0.016)
+    assert m.x.at < 100.0
+    for i in 0..60 {
+        chase(mut m, mouse(900.0, -400.0, 0, false), 0.016)
+        if i == 15 { assert m.run.at > 0.5 }
+        if i % 4 == 0 { assert is_whole(render(m.body.at, posture(m))) }
+    }
+    assert std.f64.abs(m.x.at - 900.0) < 3.0
+    assert std.f64.abs(m.y.at + 400.0) < 3.0
+    for _ in 0..60 { chase(mut m, mouse(900.0, -400.0, 0, false), 0.016) }
+    assert m.x.at == 900.0
+    assert m.y.at == -400.0
+    assert m.idle > 0.3
+}
+
+test "it holds on to what the pointer drags" {
+    let m = standing()
+    for _ in 0..20 { chase(mut m, mouse(0.0, 0.0, LEFT_BUTTON, false), 0.016) }
+    // A click in place holds nothing.
+    assert m.grab.at == 0.0
+    for i in 0..60 {
+        chase(mut m, mouse(6.0 * i.to_f64(), 0.0, LEFT_BUTTON, false), 0.016)
+        if i % 4 == 0 { assert is_whole(render(m.body.at, posture(m))) }
+    }
+    assert m.grab.at > 0.9
+    // Its paws stay on the thing.
+    assert std.f64.abs(m.x.at - 354.0) < 12.0
+    for _ in 0..40 { chase(mut m, mouse(354.0, 0.0, 0, false), 0.016) }
+    assert m.grab.at < 0.05
+}
+
+test "it shrinks on menus" {
+    let m = standing()
+    for i in 0..60 {
+        chase(mut m, mouse(0.0, 0.0, 0, true), 0.016)
+        if i % 5 == 0 { assert is_whole(render(m.body.at, posture(m))) }
+    }
+    assert posture(m).size < 0.56
+    for _ in 0..60 { chase(mut m, mouse(0.0, 0.0, 0, false), 0.016) }
+    assert posture(m).size > 0.99
 }

@@ -1,21 +1,21 @@
 namespace cat_cursor
 
-/// Width and height of the cursor, in screen pixels.
-pub const SIDE: u64 = 96
+/// Width and height of the picture of the cat, in screen pixels.
+pub const SIDE: u64 = 128
 /// Each pixel averages `SAMPLES` x `SAMPLES` rays, which smooths the edges.
 priv const SAMPLES: u64 = 3
 /// Rays per side of the picture.
-priv const RAYS: u64 = 288
-/// Width of the scene, in the cat's units.
-priv const SPAN: f64 = 2.6
-/// Size of a screen pixel, in the cat's units.
-priv const PIXEL: f64 = SPAN / 96.0
+priv const RAYS: u64 = 384
+/// Size of a screen pixel, in the units of a full-size cat.
+priv const PIXEL: f64 = 2.6 / 96.0
 /// Width of the white sticker border, in the cat's units.
 priv const BORDER: f64 = 0.066
 
-/// A finished picture: `0xAARRGGBB` pixels from the top row down, and the pixel that clicks.
+/// A finished square picture: `0xAARRGGBB` pixels from the top row down, its side, and the pixel
+/// that goes on the pointer.
 pub struct Picture {
     pub pixels: Vec<u32>
+    pub side: u64
     pub hot_x: u64
     pub hot_y: u64
 }
@@ -60,12 +60,13 @@ pub fn view_angle(heading: f64) -> f64 {
 pub fn render(heading: f64, p: Posture) -> Picture {
     let cat = build(p)
     let cam = camera(view_angle(heading))
-    let (across, above) = framing(cat, cam, 1.12 * std.f64.max(p.sleep, fallen(p)))
-    let centre = add_scaled(add_scaled(cat.middle, cam.right, across), cam.up, above)
-    let unit = SPAN / RAYS.to_f64()
+    let pixel = PIXEL / p.size
+    let (across, above) = middle(cat, cam, p, pixel)
+    let centre = add_scaled(add_scaled(cat.toes, cam.right, across * pixel), cam.up, above * pixel)
+    let unit = pixel / SAMPLES.to_f64()
     let half = RAYS.to_f64() / 2.0
-    let corner = add_scaled(add_scaled(add_scaled(centre, cam.right, -half * unit), cam.up, half * unit), cam.forward, -2.0)
-    let near = limbs_by_tile(cat, cam, centre)
+    let corner = add_scaled(add_scaled(add_scaled(centre, cam.right, -half * unit), cam.up, half * unit), cam.forward, -2.5)
+    let near = limbs_by_tile(cat, cam, centre, pixel)
     // One ray per pixel first. Only pixels on an edge, a fold or an eye then get all their rays.
     let coarse: Vec<Hit> = Vec.with_capacity(SIDE * SIDE)
     for y in 0..SIDE {
@@ -92,67 +93,71 @@ pub fn render(heading: f64, p: Posture) -> Picture {
                 pixels.push(colour)
             } else {
                 let start = ray_start(cam, corner, unit, x * SAMPLES + SAMPLES / 2, y * SAMPLES + SAMPLES / 2)
-                pixels.push(over(colour, black(shadow(cam, start, p))))
+                let ground = black(shadow(cam, start, p))
+                if p.ripple < 1.0 { ground = over(ring(cam, start, cat.toes, p), ground) }
+                pixels.push(over(colour, ground))
             }
         }
     }
-    if p.sleep > 0.9 { draw_snores(mut pixels, cat, cam, centre, p.nap) }
-    if p.tip != 0.0 { draw_stars(mut pixels, cat, cam, centre, p) }
-    draw_arrow(mut pixels)
-    Picture { pixels: move pixels, hot_x: HOT, hot_y: HOT }
+    if p.sleep > 0.9 { draw_snores(mut pixels, cat, cam, centre, p.nap, pixel) }
+    if p.tip != 0.0 { draw_stars(mut pixels, cat, cam, centre, p, pixel) }
+    let most = SIDE.to_f64() - 1.0
+    Picture {
+        pixels: move pixels
+        side: SIDE
+        hot_x: std.f64.clamp(SIDE.to_f64() / 2.0 - across, 0.0, most).to_u64()
+        hot_y: std.f64.clamp(SIDE.to_f64() / 2.0 + above, 0.0, most).to_u64()
+    }
 }
 
-/// The pixel that clicks, from the left and from the top: the tip of the arrow. It never moves.
-pub const HOT: u64 = 2
-
-/// How far right of and above the middle of the cat the picture is centred. The cat stands
-/// below and to the right of the arrow, and moves over only when it would stick out.
-priv fn framing(cat: Cat, cam: Camera, room: f64) -> (f64, f64) {
-    let left = 0.0
-    let right = 0.0
-    let low = 0.0
-    // Room for the letters above a sleeping cat, or the stars above a dizzy one.
-    let high = room
+/// Middle of the cat as the camera sees it: whole pixels to the right of and above its toes, so
+/// that the cat does not tremble when its outline changes.
+priv fn middle(cat: Cat, cam: Camera, p: Posture, pixel: f64) -> (f64, f64) {
+    // Room for the ring of a click, and for the letters or stars above the cat.
+    let ring = if p.ripple < 1.0 { RING } else { 0.0 }
+    let left = -ring
+    let right = ring
+    let low = -ring
+    let high = std.f64.max(ring, 1.65 * std.f64.max(p.sleep, fallen(p)))
     for i in 0..cat.fur.len() {
         let l = cat.fur[i]
-        let a = flatten(cam, cat.middle, l.a)
-        let b = flatten(cam, cat.middle, l.b)
+        let a = flatten(cam, cat.toes, l.a)
+        let b = flatten(cam, cat.toes, l.b)
         left = std.f64.min(left, std.f64.min(a.x - l.ra, b.x - l.rb))
         right = std.f64.max(right, std.f64.max(a.x + l.ra, b.x + l.rb))
         low = std.f64.min(low, std.f64.min(a.y - l.ra, b.y - l.rb))
         high = std.f64.max(high, std.f64.max(a.y + l.ra, b.y + l.rb))
     }
-    let half = SPAN / 2.0 - BORDER - 1.5 * PIXEL
-    (within(-9.0 * PIXEL, right - half, left + half), within(12.0 * PIXEL, high - half, low + half))
+    (std.f64.floor((left + right) / 2.0 / pixel + 0.5), std.f64.floor((low + high) / 2.0 / pixel + 0.5))
 }
 
-/// `x` kept between `least` and `most`, or halfway if there is no room.
-priv fn within(x: f64, least: f64, most: f64) -> f64 {
-    if least > most { (least + most) / 2.0 } else { std.f64.clamp(x, least, most) }
-}
+/// Side of the picture of the dot, and its pixel that clicks.
+priv const DOT_SIDE: u64 = 32
+priv const DOT_HOT: u64 = 8
 
-/// Draws the small arrow whose tip shows exactly where a click lands.
-priv fn draw_arrow(mut pixels: Vec<u32>) {
-    let corners: Vec<(f64, f64)> = [(0.0f64, 0.0f64), (0.0, 14.5), (3.4, 11.4), (5.8, 16.6), (8.3, 15.5), (5.9, 10.4), (10.4, 10.2)]
-    let origin = HOT.to_f64() + 0.9
-    for y in 0..22 {
-        for x in 0..16 {
-            let px = x.to_f64() + 0.5 - origin
-            let py = y.to_f64() + 0.5 - origin
-            let d = 100.0
-            let inside = false
-            for i in 0..corners.len() {
-                let (ax, ay) = corners[i]
-                let (bx, by) = corners[(i + 1) % corners.len()]
-                d = std.f64.min(d, limb_distance(limb(vec3(ax, ay, 0.0), vec3(bx, by, 0.0), 0.0, 0.0), vec3(px, py, 0.0)))
-                if (ay > py) != (by > py) && px < ax + (py - ay) / (by - ay) * (bx - ax) { inside = !inside }
-            }
-            if inside { d = -d }
-            let rim = channel(1.7 - d) << 24
-            let fill = channel(0.5 - d) << 24 | 0xFFFFFF
-            pixels[y * SIDE + x] = over(over(fill, rim), pixels[y * SIDE + x])
+/// The dot that replaces the pointer: its centre is exactly where a click lands. Grey with a
+/// light rim, it shows on any colour, and on the cat.
+pub fn spot() -> Picture {
+    let pixels: Vec<u32> = []
+    for y in 0..DOT_SIDE {
+        for x in 0..DOT_SIDE {
+            let d = length(vec3(x.to_f64() - DOT_HOT.to_f64(), y.to_f64() - DOT_HOT.to_f64(), 0.0))
+            pixels.push(over(channel(4.0 - d) << 24 | 0x7C7C7C, channel(5.4 - d) << 24 | 0xF6F7F2))
         }
     }
+    Picture { pixels: move pixels, side: DOT_SIDE, hot_x: DOT_HOT, hot_y: DOT_HOT }
+}
+
+/// Radius of a click's ring at its widest, in the cat's units.
+priv const RING: f64 = 0.62
+
+/// The ring that a click spreads on the ground, where the ray from `start` reaches it.
+priv fn ring(cam: Camera, start: Vec3, toes: Vec3, p: Posture) -> u32 {
+    let ground = add_scaled(start, cam.forward, -start.y / cam.forward.y)
+    let edge = (length(add_scaled(ground, toes, -1.0)) - RING * (0.25 + 0.68 * p.ripple)) * p.size
+    let line = std.f64.clamp(1.6 - std.f64.abs(edge) / 0.025, 0.0, 1.0)
+    let disc = std.f64.clamp(-edge / 0.03, 0.0, 1.0)
+    channel((1.0 - p.ripple) * std.f64.max(0.75 * line, 0.35 * disc)) << 24 | 0x9A9A96
 }
 
 /// Pixels per side of a tile.
@@ -162,14 +167,15 @@ priv fn tile_of(x: u64, y: u64) -> u64 { y / TILE * (SIDE / TILE) + x / TILE }
 
 /// For each tile of the picture, the limbs that can show in it, outline and joints included.
 /// Its rays then skip all the others.
-priv fn limbs_by_tile(cat: Cat, cam: Camera, centre: Vec3) -> Vec<Vec<Limb>> {
-    let size = SPAN / (SIDE / TILE).to_f64()
+priv fn limbs_by_tile(cat: Cat, cam: Camera, centre: Vec3, pixel: f64) -> Vec<Vec<Limb>> {
+    let size = pixel * TILE.to_f64()
+    let half = pixel * SIDE.to_f64() / 2.0
     let reach = BORDER + BLEND + size * 0.7072
     let tiles: Vec<Vec<Limb>> = []
     for ty in 0..SIDE / TILE {
         for tx in 0..SIDE / TILE {
-            let u = (tx.to_f64() + 0.5) * size - SPAN / 2.0
-            let v = SPAN / 2.0 - (ty.to_f64() + 0.5) * size
+            let u = (tx.to_f64() + 0.5) * size - half
+            let v = half - (ty.to_f64() + 0.5) * size
             let near: Vec<Limb> = []
             for i in 0..cat.fur.len() {
                 let l = cat.fur[i]
@@ -229,7 +235,7 @@ priv fn trace(cat: Cat, fur: Vec<Limb>, cam: Camera, origin: Vec3) -> Hit {
         if d < 0.002 { return if on_eye(cat, cam, p) { .Eye(t) } else { .Fur(t) } }
         nearest = std.f64.min(nearest, d)
         t += d
-        if t > 4.0 { break }
+        if t > 5.0 { break }
     }
     if nearest < BORDER { .Border } else { .Nothing }
 }
@@ -338,7 +344,7 @@ priv fn shadow(cam: Camera, start: Vec3, p: Posture) -> f64 {
 }
 
 /// Draws the stars that circle above the head of a cat that fell over.
-priv fn draw_stars(mut pixels: Vec<u32>, cat: Cat, cam: Camera, centre: Vec3, p: Posture) {
+priv fn draw_stars(mut pixels: Vec<u32>, cat: Cat, cam: Camera, centre: Vec3, p: Posture, pixel: f64) {
     let shown = std.f64.clamp(2.0 * fallen(p) - 0.8, 0.0, 1.0)
     if shown <= 0.0 { return }
     let head = flatten(cam, centre, cat.fur[0].a)
@@ -347,9 +353,9 @@ priv fn draw_stars(mut pixels: Vec<u32>, cat: Cat, cam: Camera, centre: Vec3, p:
     for i in 0..5 {
         let (s, c) = std.f64.sin_cos(0.45 * p.swirl + 2.0 * tenth * i.to_f64())
         // Nearer stars are lower and bigger.
-        let size = 3.5 - 0.6 * s
-        let cx = half + (head.x - 0.12 + 0.5 * c) / PIXEL
-        let cy = half - (head.y + 0.98 + 0.15 * s) / PIXEL
+        let size = (3.5 - 0.6 * s) * p.size
+        let cx = half + (head.x - 0.12 + 0.5 * c) / pixel
+        let cy = half - (head.y + 0.98 + 0.15 * s) / pixel
         for y in 0..SIDE {
             let qy = cy - y.to_f64() - 0.5
             if std.f64.abs(qy) > size + 3.0 { continue }
@@ -377,7 +383,7 @@ priv const SNORE: f64 = 1.12
 priv const SNORES: u64 = 3
 
 /// Draws the "z z z" of a cat asleep for `nap` seconds. Letters grow as they rise, then fade.
-priv fn draw_snores(mut pixels: Vec<u32>, cat: Cat, cam: Camera, centre: Vec3, nap: f64) {
+priv fn draw_snores(mut pixels: Vec<u32>, cat: Cat, cam: Camera, centre: Vec3, nap: f64, pixel: f64) {
     let from = flatten(cam, centre, add_scaled(cat.fur[0].a, vec3(-0.35, 0.42, 0.0), 1.0))
     // They drift away from the face.
     let away = if cam.right.x > 0.0 { -1.0 } else { 1.0 }
@@ -387,9 +393,9 @@ priv fn draw_snores(mut pixels: Vec<u32>, cat: Cat, cam: Camera, centre: Vec3, n
         if started < 0.0 { continue }
         let age = (started / (SNORE * SNORES.to_f64())) % 1.0
         let fade = std.f64.clamp(std.f64.min(age * 7.0, (1.0 - age) * 4.0), 0.0, 1.0)
-        let size = (0.055 + 0.055 * age) / PIXEL
-        let cx = half + (from.x + away * (0.06 + 0.16 * age)) / PIXEL
-        let cy = half - (from.y + 0.68 * age) / PIXEL
+        let size = (0.055 + 0.055 * age) / pixel
+        let cx = half + (from.x + away * (0.06 + 0.16 * age)) / pixel
+        let cy = half - (from.y + 0.68 * age) / pixel
         // The three strokes of a "z", leaning a little.
         let corners: Vec<Vec3> = [
             vec3(cx - 0.85 * size, cy - 0.85 * size, 0.0)

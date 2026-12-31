@@ -91,6 +91,18 @@ pub struct Motion {
     pub stretching: f64
     pub bow: Spring
     pub dice: f64
+    /// Where the cat is on the screen, in pixels; it runs after the pointer.
+    pub x: Spring
+    pub y: Spring
+    /// Where the left button went down, and whether the pointer drags something since.
+    pub press_x: f64
+    pub press_y: f64
+    pub dragging: bool
+    pub grab: Spring
+    /// 1 when it has shrunk to fit on a menu.
+    pub small: Spring
+    /// Seconds since the last click.
+    pub ripple: f64
 }
 
 /// Seconds without a move before the cat lies down.
@@ -111,10 +123,57 @@ pub fn standing() -> Motion {
         left: Pat { at: 0.0, held: false }, right: Pat { at: 0.0, held: false }
         both: false, pressed: 0, since_press: 100.0, twirl: 0.0, turning: 0.0, spun: 0.0, way: 1.0, dizzy: 0.0
         daze: still(0.0), tip: still(0.0), stretch_in: 12.0, stretching: 0.0, bow: still(0.0), dice: 1.0
+        x: still(0.0), y: still(0.0), press_x: 0.0, press_y: 0.0, dragging: false
+        grab: still(0.0), small: still(0.0), ripple: 100.0
     }
 }
 
-/// Moves the cat along: the pointer travelled (`dx`, `dy`) screen pixels, `dy` downwards, in
+/// What the mouse does at one instant. The position is in screen pixels, down from the top;
+/// `buttons` and `wheel` are as for [[cat_cursor.advance]].
+@derive(Copy)
+pub struct Mouse {
+    pub x: f64
+    pub y: f64
+    pub buttons: u64
+    pub wheel: f64
+    /// Whether it is over a menu.
+    pub menu: bool
+}
+
+/// Lets `dt` seconds pass while the cat runs after the pointer, as in the video. It catches up
+/// in about half a second from anywhere, and holds on to what the pointer drags.
+pub fn chase(mut m: Motion, mouse: Mouse, dt: f64) {
+    if mouse.buttons & LEFT_BUTTON == 0 {
+        m.press_x = mouse.x
+        m.press_y = mouse.y
+        m.dragging = false
+    } else if std.f64.abs(mouse.x - m.press_x) + std.f64.abs(mouse.y - m.press_y) > 6.0 {
+        m.dragging = true
+    }
+    let (from_x, from_y) = (m.x.at, m.y.at)
+    let far = std.f64.abs(mouse.x - from_x) + std.f64.abs(mouse.y - from_y)
+    if m.dizzy > FALL_AT && m.dizzy < UP_AT {
+        // Knocked out, it stays where it fell, but not for long if the pointer leaves.
+        m.x = still(from_x)
+        m.y = still(from_y)
+        if far > 60.0 && m.dizzy > FALL_AT + 0.5 { m.dizzy += 2.5 * dt }
+    } else if far < 1.0 {
+        m.x = still(mouse.x)
+        m.y = still(mouse.y)
+    } else {
+        let steps = std.f64.floor(dt * 240.0) + 1.0
+        let rate = 11.0 + 80.0 * std.f64.clamp(m.grab.at, 0.0, 1.0)
+        for _ in 0..steps.to_u64() {
+            m.x = pull(m.x, mouse.x, rate, 1.0, dt / steps)
+            m.y = pull(m.y, mouse.y, rate, 1.0, dt / steps)
+        }
+    }
+    let moved = (m.x.at - from_x, m.y.at - from_y)
+    m.small = pull(m.small, if mouse.menu { 1.0 } else { 0.0 }, 14.0, 1.0, std.f64.min(dt, 0.05))
+    advance(mut m, moved.0, moved.1, dt, mouse.buttons, mouse.wheel)
+}
+
+/// Moves the cat along: it travelled (`dx`, `dy`) screen pixels, `dy` downwards, in
 /// `dt` seconds. `buttons` adds up the mouse buttons that are down;
 /// `wheel` counts the notches it turned, positive away from the user.
 pub fn advance(mut m: Motion, dx: f64, dy: f64, dt: f64, buttons: u64, wheel: f64) {
@@ -152,6 +211,8 @@ priv fn tick(mut m: Motion, raw_x: f64, raw_y: f64, h: f64, buttons: u64) {
     // The left paw answers the left button, the right paw the right one. The body feels the blow.
     let raised = (m.left.at > 0.0 && m.left.at < 2.0, m.right.at > 0.0 && m.right.at < 2.0)
     strike(mut m, buttons, h)
+    m.ripple += h
+    m.grab = pull(m.grab, if m.dragging { 1.0 } else { 0.0 }, 18.0, 0.9, h)
     if (raised.0 && m.left.at >= 2.0) || (raised.1 && m.right.at >= 2.0) { m.squash.speed += 2.2 }
     // Smooth the pointer's speed, and read the acceleration from the smoothing itself.
     let ax = (raw_x - m.vx) * 14.0
@@ -247,6 +308,7 @@ priv fn strike(mut m: Motion, buttons: u64, h: f64) {
             m.right = Pat { at: 0.01, held: true }
         }
         m.pressed = button
+        m.ripple = 0.0
         m.since_press = 0.0
     }
     // Rearing up takes longer than lifting one paw.
@@ -267,12 +329,11 @@ priv const WELL_AT: f64 = 4.2
 /// When the pointer goes round and round the cat spins, then staggers and falls over, as in
 /// the video.
 priv fn whirl(mut m: Motion, ax: f64, ay: f64, speed: f64, h: f64) {
-    let rate = if speed > 120.0 { std.f64.clamp((m.vx * ay - m.vy * ax) / (speed * speed), -25.0, 25.0) } else { 0.0 }
+    let rate = if speed > 60.0 { std.f64.clamp((m.vx * ay - m.vy * ax) / (speed * speed), -25.0, 25.0) } else { 0.0 }
     m.turning += (rate - m.turning) * 6.0 * h
     m.twirl += (rate - m.twirl / 1.6) * h
     if m.dizzy > 0.0 {
-        // A pointer on the move again gets it up sooner.
-        m.dizzy += if m.dizzy > FALL_AT + 0.5 && speed > 250.0 { 2.5 * h } else { h }
+        m.dizzy += h
         m.twirl = 0.0
         if m.dizzy > WELL_AT { m.dizzy = 0.0 }
     } else if m.spun > 0.0 {
@@ -353,7 +414,10 @@ pub fn posture(m: Motion) -> Posture {
         pat_left: m.left.at
         pat_right: m.right.at
         rear: up
-        bow: bow
+        bow: std.f64.max(bow, 0.75 * std.f64.clamp(m.grab.at, 0.0, 1.0))
+        grab: std.f64.clamp(m.grab.at, 0.0, 1.0)
+        size: 1.0 - 0.45 * std.f64.clamp(m.small.at, 0.0, 1.0)
+        ripple: std.f64.min(m.ripple / 0.45, 1.0)
         daze: daze
         swirl: (m.clock * 7.0) % (40.0 * std.f64.PI)
         tip: m.tip.at

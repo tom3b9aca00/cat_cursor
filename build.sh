@@ -23,7 +23,7 @@ compile windows-x64 x86_64-pc-windows-msvc
 # Microsoft's own library defines this mark of floating-point code; Zig's does not.
 echo 'int _fltused = 0x9875;' > "$work/fltused.c"
 $zig cc -target x86_64-windows-gnu "$work"/x86_64-pc-windows-msvc/*.o "$work/fltused.c" windows/cat_cursor.rc \
-    -luser32 -lwinmm -lbcrypt -lws2_32 -lapi-ms-win-core-synch-l1-2-0 \
+    -luser32 -lwinmm -lgdi32 -lshcore -lbcrypt -lws2_32 -lapi-ms-win-core-synch-l1-2-0 \
     -Wl,--subsystem,windows -Wl,--stack,8388608 -Wl,--gc-sections -s -o dist/cat_cursor.exe
 rm -f dist/cat_cursor.pdb
 
